@@ -188,6 +188,10 @@ Key env vars (master): `ROUTER_REBOOT_ENABLED` (default `false`), `ROUTER_URL` (
 
 A JSON ledger (`temp/processing_ledger.json`) tracks file processing status. After restart, files within `RESTART_RECOVERY_WINDOW_SECONDS` (default 180s) are re-queued.
 
+- `on_created` records a `queued` entry (`detected_ts`) immediately, so a file detected right before a restart (still in its stability wait) is recovered from the ledger. Pruning (100 entries) sorts by `end_ts`/`start_ts`/`detected_ts` — without `detected_ts` a fresh `queued` entry sorted as 0 and was evicted on the very write that added it.
+- The mtime scans have no upper bound (`mtime >= window_start`): a file still uploading keeps getting newer mtimes, and the new watcher's initial snapshot absorbs it without ever firing `created`, so recovery is its only path.
+- `FileHandler.handle_event` is an in-flight guard (class-level `_inflight_paths`, shared by the watcher's and recovery's handlers) around `_handle_event`: a concurrent duplicate is skipped, while re-copying an already-finished file still reprocesses it.
+
 ### Master Service (Windows / shawl)
 
 In production the master (native Windows 10) runs as a Windows service via **shawl** (a maintained Rust service wrapper; NSSM is the common alternative but unmaintained since 2017), not the old Startup-folder `.bat`. This gives start-at-boot **without an interactive login** (survives an unattended power-cycle) and **auto-restart on crash** — the app has no crash supervisor of its own, so an unhandled exception otherwise exits for good ([main.py](main.py) top-level `except`).

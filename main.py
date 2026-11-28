@@ -622,7 +622,25 @@ class FileHandler(FileSystemEventHandler):
         else:
             self.logger.warning(f"Event loop not running when trying to schedule handler for {event.src_path}")
 
+    # Paths currently in handle_event, shared by every FileHandler instance (the watcher's and
+    # restart recovery's), so the same file can't be processed twice concurrently. Only touched
+    # on the event loop, so no lock is needed.
+    _inflight_paths: set = set()
+
     async def handle_event(self, event):
+        """Duplicate guard around `_handle_event` (watcher vs. restart recovery overlap).
+        Only concurrent duplicates are skipped: re-copying a finished file still reprocesses it."""
+        file_path = event.src_path
+        if file_path in FileHandler._inflight_paths:
+            self.logger.info(f"[{os.path.basename(file_path)}] Already being processed; skipping duplicate event.")
+            return
+        FileHandler._inflight_paths.add(file_path)
+        try:
+            await self._handle_event(event)
+        finally:
+            FileHandler._inflight_paths.discard(file_path)
+
+    async def _handle_event(self, event):
         """
         The core asynchronous handler for processing a new video file.
 
@@ -970,7 +988,9 @@ def prune_processing_ledger(ledger: dict, max_entries: int = 100) -> dict:
     try:
         items = []
         for k, v in ledger.items():
-            ts = v.get("end_ts") or v.get("start_ts") or 0
+            # detected_ts: a just-queued entry (no start/end yet) must not sort as ts=0 and be
+            # evicted on the very write that adds it — restart recovery relies on it.
+            ts = v.get("end_ts") or v.get("start_ts") or v.get("detected_ts") or 0
             items.append((ts, k, v))
         items.sort(key=lambda x: x[0], reverse=True)
         pruned = items[:max_entries]
@@ -1647,8 +1667,13 @@ def schedule_notification_retries(app,
 
 async def recover_missed_files_since(since_ts: float):
     """
-    Scan the recent hour directories for .mp4 files modified between
-    (since_ts - RESTART_RECOVERY_WINDOW_SECONDS) and now, and process them.
+    Scan the recent hour directories for .mp4 files modified since
+    (since_ts - RESTART_RECOVERY_WINDOW_SECONDS), and process them.
+
+    No upper mtime bound: a file still being uploaded keeps getting a newer mtime, so a
+    `<= now` check taken before the scan can miss exactly the in-flight file that the new
+    watcher's initial snapshot already absorbed (it never fires `created` for it). Overlap
+    with the watcher is handled by FileHandler's in-flight guard.
 
     Runs after the Telegram application is started to ensure notifications work.
     """
@@ -1693,7 +1718,7 @@ async def recover_missed_files_since(since_ts: float):
                         mtime = os.path.getmtime(fpath)
                     except Exception:
                         continue
-                    if window_start <= mtime <= window_end:
+                    if mtime >= window_start:
                         entry = ledger.get(fpath)
                         if entry and entry.get("status") == "completed":
                             continue
@@ -1726,7 +1751,7 @@ async def recover_missed_files_since(since_ts: float):
                                 mtime = os.path.getmtime(fpath)
                             except Exception:
                                 continue
-                            if not (window_start <= mtime <= window_end):
+                            if mtime < window_start:
                                 continue
                             entry = ledger.get(fpath)
                             if entry and entry.get("status") == "completed":
@@ -1766,7 +1791,7 @@ async def recover_missed_files_since(since_ts: float):
                             mtime = os.path.getmtime(fpath)
                         except Exception:
                             continue
-                        if not (window_start <= mtime <= window_end):
+                        if mtime < window_start:
                             continue
                         entry = ledger.get(fpath)
                         if entry and entry.get("status") == "completed":
