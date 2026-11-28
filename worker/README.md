@@ -139,9 +139,14 @@ Returns worker status. Used by master for availability checks and by the Android
   "memory_percent": 45.0,
   "memory_used_mb": 3200,
   "memory_total_mb": 7892,
-  "cpu_temp_c": 44.0
+  "cpu_temp_c": 44.0,
+  "nas_route": "primary",
+  "nas_source": "//10.0.0.1/NAS"
 }
 ```
+
+- `nas_route`: `"primary"` or `"fallback"` — whether `nas-failover` has switched the NAS mount to the master's Wi-Fi IP (from its runtime drop-in, path overridable via `NAS_FAILOVER_DROPIN`).
+- `nas_source`: CIFS source currently mounted at the NAS mount point (`null` when not mounted at the moment, e.g. automount idle). Read from `/proc/mounts`, never by touching the mount.
 
 - Master skips the worker if `battery_percent` is below `WORKER_MIN_BATTERY`.
 - `battery_plugged`: whether AC power is connected (null if no battery sensor).
@@ -188,6 +193,7 @@ Response:
 | `WORKER_WAKE_ON_LAN_IFACE_IP` | `10.0.0.1` | Local IP of the network interface to send WOL packets from |
 | `WORKER_WAKE_ON_LAN_BROADCAST_IP` | `10.0.0.255` | Broadcast address the WOL packet is sent to |
 | `WORKER_WAKE_ON_LAN_MIN_MASTER_BATTERY` | `30` | Master: WOL is sent only when the master is on AC **and** its battery is at least this % (avoids waking a drained worker right after a blackout). `0` = AC only |
+| `WORKER_ROUTE_ALERT_DELAY_SECONDS` | `120` | Master: a link/NAS route switch is announced in Telegram (with USERNAME mention) only if it still holds after this delay |
 | `WORKER_URL_FALLBACK` | (empty) | Master: second route to the same worker (e.g. `http://<worker-wifi-ip>:8741`). Health checks try `WORKER_URL` first, then this; dispatch and the dashboard use whichever answered. Empty = single route |
 | `WORKER_MONITOR_INTERVAL` | `60` | Master: background health check period (s) — sends WOL even when no videos arrive. `0` disables |
 | `WORKER_WOL_WAIT_SECONDS` | `120` | Master: after a WOL packet, a new video waits up to this long for the worker to boot before processing locally. `0` = never wait |

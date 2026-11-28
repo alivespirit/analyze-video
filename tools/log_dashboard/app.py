@@ -1641,6 +1641,36 @@ def _fetch_worker_health_bg():
             pass
 
 
+def _worker_route_info() -> Dict:
+    """Master -> worker HTTP route currently in use (primary WORKER_URL or WORKER_URL_FALLBACK),
+    read from the master's live routing state (same process). {} if unavailable."""
+    try:
+        from worker import client as wc
+        url = wc.get_worker_url()
+        fallback = wc.WORKER_URL_FALLBACK
+        on_fallback = bool(fallback) and url == fallback and url != wc.WORKER_URL
+        return {
+            "route": "fallback" if on_fallback else "primary",
+            "route_url": url,
+            "fallback_configured": bool(fallback),
+        }
+    except Exception:
+        return {}
+
+
+def _telegram_outbox_pending() -> Optional[int]:
+    """Number of Telegram messages waiting in the persistent outbox (None if unreadable)."""
+    path = os.path.join(TEMP_DIR, "telegram_outbox.json")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return len(data) if isinstance(data, list) else 0
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError):
+        return None
+
+
 def _get_worker_health() -> Optional[Dict]:
     """Return cached worker health. Uses a short sync attempt first, falls back to background."""
     if not WORKER_URL:
@@ -2362,10 +2392,14 @@ def api_monitoring():
         "battery_percent": bat.percent if bat else None,
         "battery_plugged": bat.power_plugged if bat else None,
         "battery_time_left_s": bat.secsleft if bat and bat.secsleft > 0 else None,
+        "telegram_outbox_pending": _telegram_outbox_pending(),
     }
 
-    # Worker stats (proxied with caching)
+    # Worker stats (proxied with caching). The worker reports its own NAS route
+    # (nas_route/nas_source); add the master->worker HTTP route on top.
     worker = _get_worker_health()
+    if isinstance(worker, dict):
+        worker = {**worker, **_worker_route_info()}
 
     # Recent processing ledger entries
     ledger_recent = []

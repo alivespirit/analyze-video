@@ -448,7 +448,12 @@ from worker.client import (
     get_worker_battery,
     wait_for_worker_wake,
     worker_monitor_loop,
+    get_worker_url,
+    get_nas_route,
+    set_route_change_callback,
     WORKER_ENABLED,
+    WORKER_URL,
+    WORKER_URL_FALLBACK,
 )
 from telegram_notification import button_callback, send_notifications, reaction_callback, cleanup_temp_media, send_extra_frame_reply
 from path_utils import parse_datetime_from_path
@@ -1248,6 +1253,232 @@ def schedule_extra_frame_reply(app, frames: list, file_path: str, file_basename:
         asyncio.create_task(runner())
 
 
+# --- Persistent Telegram outbox ---------------------------------------------------------------
+# Messages that couldn't be delivered are persisted here at the FIRST failure, so nothing is lost
+# when the in-memory retry chain (schedule_notification_retries) gives up during a long internet
+# outage, or when the app restarts mid-outage. Entry lifecycle:
+#   state="retrying", pid=<this process>  — the retry chain owns it; removed on success
+#   state="queued"                         — retry chain exhausted; the flusher delivers it
+# Entries owned by a different (dead) pid are treated as queued, so a restart picks them up.
+TELEGRAM_OUTBOX_PATH = os.path.join(TEMP_DIR, "telegram_outbox.json")
+TELEGRAM_OUTBOX_INTERVAL = float(os.getenv("TELEGRAM_OUTBOX_INTERVAL", "60"))        # flusher period (s)
+TELEGRAM_OUTBOX_SEND_SPACING = float(os.getenv("TELEGRAM_OUTBOX_SEND_SPACING", "3"))  # between sends (s)
+TELEGRAM_OUTBOX_MAX_AGE_HOURS = float(os.getenv("TELEGRAM_OUTBOX_MAX_AGE_HOURS", "72"))
+TELEGRAM_OUTBOX_LOCK = threading.RLock()
+
+
+def _outbox_load() -> list:
+    try:
+        with open(TELEGRAM_OUTBOX_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except FileNotFoundError:
+        return []
+    except Exception as e:
+        logger.warning(f"Telegram outbox unreadable ({e}); starting empty.")
+        return []
+
+
+def _outbox_save(entries: list) -> None:
+    tmp = TELEGRAM_OUTBOX_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(entries, f, ensure_ascii=False)
+    os.replace(tmp, TELEGRAM_OUTBOX_PATH)
+
+
+def outbox_add(file_path, file_basename, video_response, clip_path, photo_frame, timestamp_text):
+    """Persist an undelivered message (state=retrying, owned by this process). Never raises."""
+    try:
+        with TELEGRAM_OUTBOX_LOCK:
+            entries = [e for e in _outbox_load() if e.get("file_path") != file_path]
+            entries.append({
+                "file_path": file_path, "file_basename": file_basename,
+                "video_response": video_response, "clip_path": clip_path,
+                "photo_frame": photo_frame, "timestamp_text": timestamp_text,
+                "queued_ts": time.time(), "state": "retrying", "pid": os.getpid(),
+            })
+            _outbox_save(entries)
+    except Exception as e:
+        logger.warning(f"[{file_basename}] Could not persist message to Telegram outbox: {e}")
+
+
+def outbox_remove(file_path) -> None:
+    try:
+        with TELEGRAM_OUTBOX_LOCK:
+            entries = _outbox_load()
+            kept = [e for e in entries if e.get("file_path") != file_path]
+            if len(kept) != len(entries):
+                _outbox_save(kept)
+    except Exception as e:
+        logger.warning(f"Telegram outbox remove failed: {e}")
+
+
+def outbox_mark_queued(file_path) -> None:
+    try:
+        with TELEGRAM_OUTBOX_LOCK:
+            entries = _outbox_load()
+            for e in entries:
+                if e.get("file_path") == file_path:
+                    e["state"] = "queued"
+            _outbox_save(entries)
+    except Exception as e:
+        logger.warning(f"Telegram outbox update failed: {e}")
+
+
+def _retry_after_seconds(exc) -> float | None:
+    """Seconds Telegram asked us to wait (RetryAfter / 429), else None."""
+    ra = getattr(exc, "retry_after", None)
+    if ra is None:
+        return None
+    try:
+        return float(ra.total_seconds()) if hasattr(ra, "total_seconds") else float(ra)
+    except Exception:
+        return None
+
+
+_outbox_offline_logged = False
+
+
+async def flush_telegram_outbox(app) -> None:
+    """Deliver queued messages oldest-first; stop at the first failure (still offline)."""
+    global _outbox_offline_logged
+    with TELEGRAM_OUTBOX_LOCK:
+        entries = _outbox_load()
+    pid = os.getpid()
+    due = sorted(
+        (e for e in entries if e.get("state") == "queued" or e.get("pid") != pid),
+        key=lambda e: e.get("queued_ts") or 0,
+    )
+    if not due:
+        return
+    max_age = TELEGRAM_OUTBOX_MAX_AGE_HOURS * 3600
+    sent = 0
+    i = 0
+    while i < len(due):
+        e = due[i]
+        file_path = e.get("file_path")
+        basename = e.get("file_basename") or os.path.basename(file_path or "")
+        age = time.time() - (e.get("queued_ts") or 0)
+        if max_age > 0 and age > max_age:
+            logger.warning(f"[{basename}] Dropping Telegram outbox message older than {TELEGRAM_OUTBOX_MAX_AGE_HOURS:.0f}h.")
+            outbox_remove(file_path)
+            update_processing_ledger(file_path, "completed", {"telegram_status": "outbox_expired"})
+            i += 1
+            continue
+        try:
+            # " ⏳" marks a late delivery (like " ⚡️" marks fast processing).
+            await send_notifications(
+                app, (e.get("video_response") or "") + " ⏳", e.get("clip_path"), file_path, basename,
+                e.get("timestamp_text") or "", preserve_media_on_failure=True, allow_plain_fallback=True,
+                photo_frame=e.get("photo_frame"),
+            )
+        except Exception as ex:
+            wait = _retry_after_seconds(ex)
+            if wait is not None:  # rate-limited: honour it and retry the same message
+                await asyncio.sleep(min(wait + 1, 120))
+                continue
+            if not _outbox_offline_logged:
+                logger.warning(f"Telegram outbox: delivery failed, will retry ({len(due) - i} pending): {ex!r}")
+                _outbox_offline_logged = True
+            return
+        _outbox_offline_logged = False
+        outbox_remove(file_path)
+        update_processing_ledger(file_path, "completed", {"telegram_status": "sent_from_outbox", "end_ts": time.time()})
+        logger.info(f"[{basename}] Delivered from Telegram outbox (queued {age / 60:.0f} min ago).")
+        if clip_path_cleanup := (e.get("clip_path") if not KEEP_HIGHLIGHTS_CLIPS else None):
+            try:
+                await cleanup_temp_media(clip_path_cleanup, file_path, logger, basename)
+            except Exception:
+                pass
+        sent += 1
+        i += 1
+        if i < len(due):
+            await asyncio.sleep(TELEGRAM_OUTBOX_SEND_SPACING)
+    if sent:
+        logger.info(f"Telegram outbox: delivered {sent} queued message(s).")
+
+
+async def telegram_outbox_flusher(stop_event: asyncio.Event) -> None:
+    """Periodically deliver queued Telegram messages. Never raises (not in the critical task set)."""
+    if TELEGRAM_OUTBOX_INTERVAL <= 0:
+        return
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=TELEGRAM_OUTBOX_INTERVAL)
+            break
+        except asyncio.TimeoutError:
+            pass
+        try:
+            await flush_telegram_outbox(application)
+        except Exception as e:
+            logger.warning(f"Telegram outbox flush failed: {e!r}")
+
+
+# --- Worker route alerts (direct ethernet <-> Wi-Fi fallback) ---------------------------------
+# worker.client calls on_worker_route_change(kind) from whichever thread ran the health check.
+# The alert is debounced: after WORKER_ROUTE_ALERT_DELAY_SECONDS we compare the *current* route
+# with the last one announced, so a short flap sends nothing and the final state is always sent.
+WORKER_ROUTE_ALERT_DELAY_SECONDS = float(os.getenv("WORKER_ROUTE_ALERT_DELAY_SECONDS", "120"))
+_route_alert_loop = None
+_route_announced = {"link": "primary", "nas": "primary"}
+_route_alert_pending: set = set()
+_ROUTE_ALERT_TEXT = {
+    ("link", "fallback"): "\u26A0\uFE0F Зв'язок із воркером — через резервний канал Wi-Fi: пряме з'єднання не відповідає.",
+    ("link", "primary"): "\u2705 Зв'язок із воркером знову через пряме з'єднання.",
+    ("nas", "fallback"): "\u26A0\uFE0F Воркер перемкнув доступ до NAS на резервний канал Wi-Fi: пряме з'єднання не відповідає.",
+    ("nas", "primary"): "\u2705 Воркер повернув доступ до NAS на пряме з'єднання.",
+}
+
+
+def _current_route(kind: str) -> str:
+    if kind == "link":
+        url = get_worker_url()
+        return "fallback" if (WORKER_URL_FALLBACK and url == WORKER_URL_FALLBACK and url != WORKER_URL) else "primary"
+    return get_nas_route() or "primary"
+
+
+async def _send_route_alert(text: str) -> None:
+    # Plain text (no Markdown): usernames with "_" would break Markdown parsing.
+    await application.bot.send_message(chat_id=CHAT_ID, text=text)
+
+
+async def _route_alert(kind: str) -> None:
+    try:
+        await asyncio.sleep(WORKER_ROUTE_ALERT_DELAY_SECONDS)
+    finally:
+        _route_alert_pending.discard(kind)
+    try:
+        current = _current_route(kind)
+        if current == _route_announced.get(kind):
+            return  # flapped back (or nothing to report)
+        text = _ROUTE_ALERT_TEXT.get((kind, current))
+        if not text:
+            return
+        await _send_route_alert(f"{text} {USERNAME}" if USERNAME else text)
+        _route_announced[kind] = current
+        logger.info(f"Sent worker route alert: {kind} -> {current}.")
+    except Exception as e:
+        logger.warning(f"Worker route alert ({kind}) failed: {e!r}")
+
+
+def _schedule_route_alert(kind: str) -> None:
+    if kind in _route_alert_pending:
+        return
+    _route_alert_pending.add(kind)
+    asyncio.create_task(_route_alert(kind), name=f"RouteAlert-{kind}")
+
+
+def on_worker_route_change(kind: str) -> None:
+    """Called by worker.client from any thread; hands off to the event loop. Never raises."""
+    loop = _route_alert_loop
+    if loop is None or loop.is_closed():
+        return
+    try:
+        loop.call_soon_threadsafe(_schedule_route_alert, kind)
+    except Exception:
+        pass
+
+
 def schedule_notification_retries(app,
                                   video_response: str,
                                   clip_path: str | None,
@@ -1256,6 +1487,9 @@ def schedule_notification_retries(app,
                                   timestamp_text: str,
                                   delays: tuple[int, ...] = (300, 600, 900),
                                   photo_frame: str | None = None):
+    # Persist first, so the message survives a restart or the retries below running out.
+    outbox_add(file_path, file_basename, video_response, clip_path, photo_frame, timestamp_text)
+
     async def retry_sender():
         for delay in delays:
             try:
@@ -1263,6 +1497,7 @@ def schedule_notification_retries(app,
                 await send_notifications(app, video_response, clip_path, file_path, file_basename, timestamp_text, preserve_media_on_failure=True, allow_plain_fallback=False, photo_frame=photo_frame)
                 logger.info(f"[{file_basename}] Telegram retry succeeded after {delay} seconds.")
                 update_processing_ledger(file_path, "completed", {"telegram_status": "sent_retry", "retry_delay": delay, "end_ts": time.time()})
+                outbox_remove(file_path)
                 return
             except Exception as e:
                 logger.error(f"[{file_basename}] Telegram retry failed after {delay} seconds: {e}")
@@ -1273,9 +1508,14 @@ def schedule_notification_retries(app,
             # Final attempt: allow plain fallback
             await send_notifications(app, video_response, clip_path, file_path, file_basename, timestamp_text, preserve_media_on_failure=True, allow_plain_fallback=True, photo_frame=photo_frame)
             update_processing_ledger(file_path, "completed", {"telegram_status": "sent_plain_after_retries", "end_ts": time.time()})
+            outbox_remove(file_path)
         except Exception as e_final:
             logger.error(f"[{file_basename}] Final plain message attempt failed: {e_final}")
-            update_processing_ledger(file_path, "failed", {"telegram_status": "final_plain_failed", "last_error": str(e_final)[:256]})
+            # Hand over to the outbox flusher instead of dropping the message.
+            outbox_mark_queued(file_path)
+            update_processing_ledger(file_path, "completed", {"telegram_status": "queued_outbox", "last_error": str(e_final)[:256]})
+            logger.warning(f"[{file_basename}] Message queued in Telegram outbox; will be sent when Telegram is reachable.")
+            return  # keep the clip: the flusher still needs it (and cleans it up after sending)
         try:
             if clip_path and not KEEP_HIGHLIGHTS_CLIPS:
                 await cleanup_temp_media(clip_path, file_path, logger, file_basename)
@@ -1641,6 +1881,12 @@ async def main():
     # Periodic worker health check → WOL even when no videos arrive (not in `tasks`, so a
     # failure here can never take the app down). Reference kept so the task isn't GC'd.
     worker_monitor_task = asyncio.create_task(worker_monitor_loop(stop_event), name="WorkerMonitorTask")
+    # Telegram alerts when the worker link / NAS switches between ethernet and Wi-Fi fallback.
+    global _route_alert_loop
+    _route_alert_loop = asyncio.get_running_loop()
+    set_route_change_callback(on_worker_route_change)
+    # Delivers Telegram messages queued during long outages (also not in `tasks`).
+    outbox_task = asyncio.create_task(telegram_outbox_flusher(stop_event), name="TelegramOutboxTask")
     # Use task names for better debugging if needed
     telegram_task = asyncio.create_task(run_telegram_bot(stop_event), name="TelegramBotTask")
     watcher_task = asyncio.create_task(run_file_watcher(stop_event), name="FileWatcherTask")

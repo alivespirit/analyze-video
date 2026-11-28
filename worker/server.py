@@ -33,6 +33,13 @@ WORKER_PATH_PREFIX = os.getenv("WORKER_PATH_PREFIX", "/mnt/nas/")
 _MASTER_PREFIX_NORM = MASTER_PATH_PREFIX.replace("\\", "/").rstrip("/") + "/"
 _MASTER_PREFIX_NORM_UPPER = _MASTER_PREFIX_NORM.upper()
 
+# --- NAS failover visibility (see worker/nas_failover.sh) ---
+# The failover script marks "fallback" by writing this runtime drop-in; absent = primary.
+NAS_FAILOVER_DROPIN = os.getenv(
+    "NAS_FAILOVER_DROPIN", "/run/systemd/system/mnt-nas.mount.d/50-nas-failover.conf"
+)
+_NAS_MOUNT_POINT = WORKER_PATH_PREFIX.rstrip("/") or "/"
+
 # --- Worker settings ---
 WORKER_MAX_CONCURRENT = int(os.getenv("WORKER_MAX_CONCURRENT", "2"))
 GALLERY_PRECHECK_INTERVAL = int(os.getenv("GALLERY_PRECHECK_INTERVAL", "60"))
@@ -267,6 +274,23 @@ async def startup():
 
 # --- Endpoints ---
 
+def _nas_status():
+    """(route, source): route is "primary"/"fallback" per the nas-failover drop-in; source is
+    the CIFS source currently mounted at the NAS mount point (None if not mounted right now,
+    e.g. automount idle). Reads /proc/mounts only — never touches a possibly-hung mount."""
+    route = "fallback" if os.path.exists(NAS_FAILOVER_DROPIN) else "primary"
+    source = None
+    try:
+        with open("/proc/mounts", "r") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 3 and parts[1] == _NAS_MOUNT_POINT and parts[2] in ("cifs", "smb3"):
+                    source = parts[0]
+    except Exception:
+        pass
+    return route, source
+
+
 @app.get("/health")
 async def health():
     battery = psutil.sensors_battery()
@@ -276,6 +300,10 @@ async def health():
         load1, load5, load15 = os.getloadavg()
     except (OSError, AttributeError):
         load1 = load5 = load15 = None
+    try:
+        nas_route, nas_source = _nas_status()
+    except Exception:
+        nas_route, nas_source = None, None
     cpu_temp = None
     try:
         temps = psutil.sensors_temperatures()
@@ -300,6 +328,8 @@ async def health():
         "memory_used_mb": mem.used // (1024 * 1024),
         "memory_total_mb": mem.total // (1024 * 1024),
         "cpu_temp_c": cpu_temp,
+        "nas_route": nas_route,
+        "nas_source": nas_source,
     }
 
 

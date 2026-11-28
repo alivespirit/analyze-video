@@ -74,6 +74,8 @@ _last_health_time = 0.0
 _last_health_ok = False
 _last_worker_battery = None  # last-seen worker battery percent
 _active_worker_url = WORKER_URL  # route that last answered /health
+_last_nas_route = None  # worker-reported NAS route ("primary"/"fallback"), None until first seen
+_route_change_callback = None  # fn(kind) with kind "link"/"nas"; set by main for Telegram alerts
 
 # --- Lazy-loaded local detect_motion ---
 _detect_motion_fn = None
@@ -101,6 +103,27 @@ def get_worker_battery():
 def get_worker_url():
     """Return the worker base URL currently in use (primary or fallback route)."""
     return _active_worker_url
+
+
+def get_nas_route():
+    """Last worker-reported NAS route ("primary"/"fallback"), or None if not seen yet."""
+    return _last_nas_route
+
+
+def set_route_change_callback(fn):
+    """Register fn(kind) called (from any thread) when the "link" or "nas" route changes."""
+    global _route_change_callback
+    _route_change_callback = fn
+
+
+def _notify_route_change(kind):
+    cb = _route_change_callback
+    if cb is None:
+        return
+    try:
+        cb(kind)
+    except Exception as e:
+        logger.debug("Route change callback failed: %r", e)
 
 
 def _candidate_urls():
@@ -159,7 +182,7 @@ def _check_worker_health(log_failures: bool = True) -> bool:
     log_failures=False logs failures at DEBUG (used by the periodic monitor, so a long
     outage doesn't write two warnings a minute).
     """
-    global _last_worker_battery, _active_worker_url
+    global _last_worker_battery, _active_worker_url, _last_nas_route
     log_fail = logger.warning if log_failures else logger.debug
     for attempt in range(2):
         errors = []
@@ -170,12 +193,19 @@ def _check_worker_health(log_failures: bool = True) -> bool:
                 data = resp.json()
                 status_ok = data.get("status") == "ok"
                 battery = data.get("battery_percent")
+                nas_route = data.get("nas_route")
             except Exception as e:
                 errors.append(e if len(_candidate_urls()) == 1 else f"{url}: {e!r}")
                 continue
             if url != _active_worker_url:
                 logger.warning("Worker route switched: %s -> %s", _active_worker_url, url)
                 _active_worker_url = url
+                _notify_route_change("link")
+            if nas_route and nas_route != _last_nas_route:
+                if _last_nas_route is not None or nas_route != "primary":
+                    logger.warning("Worker NAS route: %s -> %s", _last_nas_route or "unknown", nas_route)
+                _last_nas_route = nas_route
+                _notify_route_change("nas")
             if not status_ok:
                 return False
             _last_worker_battery = battery

@@ -65,7 +65,7 @@ There is no automated test suite. Validation is done via `tools/validate_log_rep
 2. If worker available: async HTTP dispatch to `worker/server.py`; otherwise queues to `motion_executor` locally
 3. `detect_motion.py` returns result dict with status, clip path, person/car counts, crossing info, ReID results
 4. `analyze_video.py` decides whether to call Gemini based on motion status and time of day
-5. `telegram_notification.py` sends animation/photo/text with retry and grouping logic
+5. `telegram_notification.py` sends animation/photo/text with retry and grouping logic; undeliverable messages go to the persistent Telegram outbox (see below)
 
 ### Directory Structure
 
@@ -133,6 +133,8 @@ A background `worker_monitor_loop` (started in `main.py`, not part of the critic
 
 `WORKER_URL_FALLBACK` (master, default empty) is a second URL for the same worker (its Wi-Fi IP via the router). `_check_worker_health` tries `WORKER_URL` then the fallback; the first that answers becomes the active route (`get_worker_url()`), used by dispatch and the dashboard health proxy. WOL is only sent when all routes fail. On the worker, `worker/nas_failover.sh` (systemd `nas-failover.service`) switches `mnt-nas.mount`'s CIFS source to the master's Wi-Fi IP via a `/run` drop-in when the direct link is down, and fails back when it's stable and the worker is idle. See `worker/README.md`.
 
+**Route alerts.** `_check_worker_health` also tracks the worker-reported `nas_route` (`get_nas_route()`) and calls an optional callback (`set_route_change_callback`, fully guarded) on a link or NAS route change. `main.py` registers `on_worker_route_change`, which hops onto the event loop (`call_soon_threadsafe`) and, after `WORKER_ROUTE_ALERT_DELAY_SECONDS` (default `120`), sends a plain-text Ukrainian Telegram alert with the `USERNAME` mention **only if** the current route differs from the last one announced — short flaps stay silent, the final state is always reported (failover ⚠️ / recovery ✅). A failed send is logged and retried on the next change.
+
 ### Highlight Clips and Daily Directories
 
 Highlight clips are saved to daily subdirectories under `TEMP_DIR` (`temp/YYYYMMDD/<video>.mp4`). The `KEEP_HIGHLIGHTS_CLIPS` env var (default `true`) controls whether clips are preserved after Telegram send — when true, clips remain for viewing in the Android dashboard and are cleaned up by the daily directory retention process. Both `main.py` and `telegram_notification.py` check this setting.
@@ -166,6 +168,10 @@ Tesla State of Charge is fetched by a periodic scheduler in `main.py` (`tesla_so
 ### Empty Recordings (`empty` status)
 
 When the router's Wi-Fi misbehaves the camera uploads near-empty files (≤~100 KB instead of MBs). After the stability wait, `main.handle_event` classifies a file of `≤ EMPTY_VIDEO_MAX_BYTES` (default `200000` — kept low because legit 640x360/896x512 low-res clips can be small; `0` = only 0-byte files) as status `empty` — after one re-check `EMPTY_VIDEO_CONFIRM_SECONDS` (default `20`) later, so a stalled-but-resuming upload isn't misclassified. `empty` skips motion detection (and the worker/WOL wait) entirely, logs `... Status: empty` (picked up by the dashboard), runs in the fast lane, and `analyze_video` returns a "📭 Порожнє відео (N КБ)" line. It goes into the grouped text message, but the first `empty` of an outage (no other `empty` within `EMPTY_ALERT_GAP_SECONDS`, default `1800`) starts a **new** group message (`send_notifications(new_group=True)`) so the phone gets a notification; later ones join silently. `wait_for_file_stable` returns the stable size and gives up on a file still at 0 bytes after `ZERO_SIZE_FILE_TIMEOUT_SECONDS` (default `300`) — previously it waited forever. The Android app doesn't know `empty` yet: it renders it with the generic unknown colour/label (every `when` has an `else`).
+
+### Telegram Outbox
+
+`schedule_notification_retries` (5/15/30-minute in-memory retries after a failed send) first persists the message to `temp/telegram_outbox.json` (`outbox_add`, `state="retrying"`, `pid`). A successful retry removes it; if the final plain attempt also fails the entry becomes `state="queued"` (ledger `telegram_status="queued_outbox"`) instead of being dropped. `telegram_outbox_flusher` (task in `main()`, not in the critical `tasks` set) runs `flush_telegram_outbox` every `TELEGRAM_OUTBOX_INTERVAL` (default `60` s): queued entries — and entries owned by a different (dead) pid, i.e. left over from before a restart — are sent oldest-first via `send_notifications(..., allow_plain_fallback=True)` with a ` ⏳` suffix, `TELEGRAM_OUTBOX_SEND_SPACING` (3 s) apart; `RetryAfter` (429) is honoured and the same message retried; any other failure stops the round (still offline — logged once per outage). Entries older than `TELEGRAM_OUTBOX_MAX_AGE_HOURS` (72) are dropped (`outbox_expired`). The flusher never touches this process's own `retrying` entries. The `new_group` alert flag is not persisted (late `empty` lines join the current group).
 
 ### Restart Recovery
 
@@ -254,7 +260,7 @@ Enable via `ENABLE_LOG_DASHBOARD=true`. Default port: `8192`.
 | `GET /api/today/stats?day=` | Aggregated stats (status counts, gate counts, processing times, away/back intervals). For today, open away intervals get `dur` filled with elapsed time and an `ongoing: true` flag |
 | `GET /api/stats/overall` | Overall stats with per-day data, events heatmap, weekday heatmap. Heatmaps use the union of (log-file days, cached days) excluding today so the pattern window survives log retention; weekday cells include per-bin `away_occurrences` / `back_occurrences` |
 | `GET /api/stats/reid` | ReID auto-detection accuracy per day: TP/FP/FN, precision/recall/F1, average match score, 7-day MA. Each per-day entry also returns `events: [{video, hhmmss, kind: TP\|FP\|FN\|FPFN, score, crop_url}]` for the recognition-wall view. Persisted in `temp/reid_metrics_cache.json` (v3) and never pruned |
-| `GET /api/monitoring` | Master CPU/RAM/battery + worker health proxy + recent processing ledger |
+| `GET /api/monitoring` | Master CPU/RAM/battery + `telegram_outbox_pending` + worker health proxy (incl. worker-reported `nas_route`/`nas_source`, plus master-side `route` (`primary`/`fallback`), `route_url`, `fallback_configured`) + recent processing ledger |
 | `GET /api/events/latest?since=` | Away/back events with current home/away status (for notifications). May include `next_prediction: {kind: "away"\|"back", predicted_hhmm, confidence, basis_count, basis_total, imminent}` when the same-weekday pattern has ≥4 samples, ≥30% confidence, and the predicted time is within a 3-hour horizon (back predictions also require ≥20 min after the away start) |
 | `POST /api/reid/copy` | Copy ReID crop to positive or negative gallery |
 | `GET /api/image/{basename}` | Serve images (crops, frames) from TEMP_DIR or VIDEO_FOLDER |
@@ -265,6 +271,8 @@ All `?day=` parameters default to today (or latest available day). API responses
 The `has_frames` field in `/api/today/videos` is derived from "Saved ... frame to" log messages via `collect_metrics()`, avoiding filesystem scans during video list construction.
 
 Worker health is proxied via `_get_worker_health()` with 30s cache. When the worker is configured (`WORKER_URL` set) but unreachable, returns `{"status": "offline"}` instead of `null`.
+
+The worker part of `/api/monitoring` merges two sources: the worker's own `/health` (`nas_route` from the `nas-failover` drop-in, `nas_source` from `/proc/mounts`) and the master's live routing state from `worker.client.get_worker_url()` (`route`, `route_url`, `fallback_configured`) — the dashboard runs in the master process, so no extra call is needed. `route` is the last route that answered, so it's meaningful only while `status` is `ok`.
 
 `/api/monitoring` reads master stats from `psutil` — `cpu_percent(interval=None)` (non-blocking, 10s cache), `virtual_memory()`, `sensors_battery()`.
 
