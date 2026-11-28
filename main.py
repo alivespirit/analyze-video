@@ -1573,8 +1573,8 @@ async def _router_reboot(file_basename: str, empty_count: int) -> None:
         # Notice first: the reboot takes the internet down for ~1-2 min.
         try:
             await asyncio.wait_for(_send_route_alert(
-                f"\U0001F504 Порожні записи з камери: {empty_count} за {window_min} хв. "
-                f"Перезавантажую роутер.{mention}"), timeout=30)
+                f"\U0001F504 Порожняка: {empty_count} шт за {window_min} хв. "
+                f"Пробуєм перезавантажити роутер {mention}"), timeout=30)
         except Exception as e:
             logger.warning(f"Router reboot notice not sent ({e!r}); rebooting anyway.")
         from router_control import reboot_router
