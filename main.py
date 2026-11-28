@@ -809,6 +809,10 @@ class FileHandler(FileSystemEventHandler):
             _last_empty_ts = now_ts
             if new_group:
                 self.logger.warning(f"[{file_basename}] Empty recording — camera upload problem (check the router).")
+                # Mention the user on the alert line only: it starts a new message (mentions in
+                # message edits don't notify, so later empties in the same group skip it).
+                if USERNAME:
+                    video_response += f"\n{USERNAME}"
 
         try:
             primary_msg = await send_notifications(self.app, video_response, clip_path, file_path, file_basename, timestamp_text, preserve_media_on_failure=True, allow_plain_fallback=False, photo_frame=photo_frame, new_group=new_group)
