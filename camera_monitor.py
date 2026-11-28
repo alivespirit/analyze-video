@@ -233,7 +233,7 @@ def _apply_result(ok: bool, latency, detail, lan_ok, now: float) -> None:
         if s["status"] != "offline" and now - s["fail_since_ts"] >= CAMERA_OFFLINE_AFTER_SECONDS:
             s["status"] = "offline"
             s["since_ts"] = s["fail_since_ts"]
-            _queue_alert(f"⚠️ Камера відпала о {_fmt_hhmm(s['fail_since_ts'])} :(", now)
+            _queue_alert(f"⚠️ Камера відпала о {_fmt_hhmm(s['fail_since_ts'])} 😢", now)
             logger.warning(f"Camera {CAMERA_HOST} is OFFLINE (failing since "
                            f"{_fmt_hhmm(s['fail_since_ts'])}: {detail}).")
             dirty = True
