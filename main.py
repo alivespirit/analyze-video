@@ -512,7 +512,9 @@ ZERO_SIZE_FILE_TIMEOUT_SECONDS = float(os.getenv("ZERO_SIZE_FILE_TIMEOUT_SECONDS
 EMPTY_ALERT_GAP_SECONDS = float(os.getenv("EMPTY_ALERT_GAP_SECONDS", "1800"))
 _last_empty_ts = 0.0
 # Auto router reboot (router_control.py, Huawei WS5200 web API, stdlib only): when
-# ROUTER_REBOOT_EMPTY_COUNT empty recordings arrive within ROUTER_REBOOT_WINDOW_SECONDS, post a
+# ROUTER_REBOOT_EMPTY_COUNT empty recordings arrive within ROUTER_REBOOT_WINDOW_SECONDS, or
+# ROUTER_REBOOT_CONSECUTIVE_COUNT empties arrive in a row with no good upload in between (any time
+# span — at night the camera sends only 1-2 videos/hour, so the window never fills), post a
 # Telegram notice and reboot the router. Guarded by a cooldown and a rolling-24h cap, persisted in
 # ROUTER_REBOOT_STATE_FILE so restarts don't reset them (if the camera itself is broken, a reboot
 # won't help — the limits stop a reboot loop). Credentials: ROUTER_USERNAME/ROUTER_PASSWORD or
@@ -520,6 +522,9 @@ _last_empty_ts = 0.0
 ROUTER_REBOOT_ENABLED = os.getenv("ROUTER_REBOOT_ENABLED", "false").strip().lower() in ("true", "1", "yes")
 ROUTER_REBOOT_EMPTY_COUNT = max(1, int(os.getenv("ROUTER_REBOOT_EMPTY_COUNT", "2")))
 ROUTER_REBOOT_WINDOW_SECONDS = float(os.getenv("ROUTER_REBOOT_WINDOW_SECONDS", "1800"))
+# Consecutive empties regardless of time (0 = off). Any non-empty upload resets the streak; it's
+# persisted in the state file so a restart in the middle of a quiet night doesn't lose it.
+ROUTER_REBOOT_CONSECUTIVE_COUNT = max(0, int(os.getenv("ROUTER_REBOOT_CONSECUTIVE_COUNT", str(ROUTER_REBOOT_EMPTY_COUNT))))
 ROUTER_REBOOT_COOLDOWN_SECONDS = float(os.getenv("ROUTER_REBOOT_COOLDOWN_SECONDS", "7200"))
 ROUTER_REBOOT_MAX_PER_DAY = int(os.getenv("ROUTER_REBOOT_MAX_PER_DAY", "3"))
 ROUTER_REBOOT_STATE_FILE = os.getenv("ROUTER_REBOOT_STATE_FILE", "")  # default: TEMP_DIR/router_reboot.json
@@ -527,7 +532,7 @@ _router_empty_ts: list[float] = []
 _router_reboot_running = False
 if ROUTER_REBOOT_ENABLED:
     logger.info(f"Router auto-reboot enabled: {ROUTER_REBOOT_EMPTY_COUNT} empty recordings within "
-                f"{int(ROUTER_REBOOT_WINDOW_SECONDS)}s; cooldown {int(ROUTER_REBOOT_COOLDOWN_SECONDS)}s, "
+                f"{int(ROUTER_REBOOT_WINDOW_SECONDS)}s or {ROUTER_REBOOT_CONSECUTIVE_COUNT} in a row; cooldown {int(ROUTER_REBOOT_COOLDOWN_SECONDS)}s, "
                 f"max {ROUTER_REBOOT_MAX_PER_DAY}/24h.")
 try:
     # A dedicated executor for CPU-bound motion detection to ensure it runs one at a time.
@@ -707,6 +712,8 @@ class FileHandler(FileSystemEventHandler):
         fast_processing = False
         queue_depth = None
         is_empty = file_size <= EMPTY_VIDEO_MAX_BYTES
+        if not is_empty:
+            note_upload_ok_for_router_reboot()  # a good upload breaks the empty streak
         try:
             current_loop = asyncio.get_running_loop()
             if is_empty:
@@ -1529,27 +1536,43 @@ def _router_state_path() -> str:
     return ROUTER_REBOOT_STATE_FILE or os.path.join(TEMP_DIR, "router_reboot.json")
 
 
-def _load_router_reboots() -> list[float]:
+def _load_router_state() -> dict:
+    """{"reboots": [ts, ...], "empty_streak": n}. Never raises."""
     try:
         with open(_router_state_path(), "r", encoding="utf-8") as f:
-            return [float(t) for t in json.load(f).get("reboots", [])]
+            data = json.load(f)
+        return {"reboots": [float(t) for t in data.get("reboots", [])],
+                "empty_streak": int(data.get("empty_streak", 0))}
     except FileNotFoundError:
-        return []
+        pass
     except Exception as e:
         logger.warning(f"Router reboot state unreadable ({e!r}); treating as empty.")
-        return []
+    return {"reboots": [], "empty_streak": 0}
 
 
-def _save_router_reboots(reboots: list[float]) -> None:
+def _save_router_state(state: dict) -> None:
     path = _router_state_path()
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"reboots": reboots}, f)
+            json.dump(state, f)
         os.replace(tmp, path)
     except Exception as e:
         logger.warning(f"Failed to save router reboot state: {e!r}")
+
+
+def note_upload_ok_for_router_reboot() -> None:
+    """A non-empty upload: the camera's Wi-Fi works, so reset the consecutive-empty streak. Never raises."""
+    if not ROUTER_REBOOT_ENABLED:
+        return
+    try:
+        state = _load_router_state()
+        if state["empty_streak"]:
+            state["empty_streak"] = 0
+            _save_router_state(state)
+    except Exception as e:
+        logger.warning(f"Router empty-streak reset failed: {e!r}")
 
 
 def note_empty_for_router_reboot(file_basename: str) -> None:
@@ -1561,40 +1584,54 @@ def note_empty_for_router_reboot(file_basename: str) -> None:
         now = time.time()
         _router_empty_ts.append(now)
         _router_empty_ts[:] = [t for t in _router_empty_ts if now - t <= ROUTER_REBOOT_WINDOW_SECONDS]
-        count = len(_router_empty_ts)
-        if count < ROUTER_REBOOT_EMPTY_COUNT or _router_reboot_running:
+        window_count = len(_router_empty_ts)
+        state = _load_router_state()
+        state["empty_streak"] += 1
+        streak = state["empty_streak"]
+        reboots = state["reboots"] = [t for t in state["reboots"] if now - t <= 86400]
+        by_window = window_count >= ROUTER_REBOOT_EMPTY_COUNT
+        by_streak = ROUTER_REBOOT_CONSECUTIVE_COUNT > 0 and streak >= ROUTER_REBOOT_CONSECUTIVE_COUNT
+        logger.info(f"[{file_basename}] Router reboot check: {window_count} empty within "
+                    f"{int(ROUTER_REBOOT_WINDOW_SECONDS / 60)} min, {streak} in a row.")
+        if not (by_window or by_streak) or _router_reboot_running:
+            _save_router_state(state)
             return
-        reboots = [t for t in _load_router_reboots() if now - t <= 86400]
         if reboots and now - max(reboots) < ROUTER_REBOOT_COOLDOWN_SECONDS:
             logger.info(f"[{file_basename}] Router reboot skipped: cooldown "
                         f"({int((now - max(reboots)) / 60)} min since last).")
+            _save_router_state(state)
             return
         if len(reboots) >= ROUTER_REBOOT_MAX_PER_DAY:
             logger.warning(f"[{file_basename}] Router reboot skipped: {len(reboots)} reboots in the last 24h "
                            f"(cap {ROUTER_REBOOT_MAX_PER_DAY}).")
+            _save_router_state(state)
             return
         # Record the attempt up front: a failed/crashed attempt still counts toward the limits.
         reboots.append(now)
-        _save_router_reboots(reboots)
+        state["empty_streak"] = 0
+        _save_router_state(state)
         _router_empty_ts.clear()
+        if by_window:
+            reason = f"{window_count} шт за {int(round(ROUTER_REBOOT_WINDOW_SECONDS / 60))} хв"
+        else:
+            reason = f"{streak} шт поспіль"
         _router_reboot_running = True
-        asyncio.create_task(_router_reboot(file_basename, count), name="RouterReboot")
+        asyncio.create_task(_router_reboot(file_basename, reason), name="RouterReboot")
     except Exception as e:
         _router_reboot_running = False
         logger.warning(f"[{file_basename}] Router reboot trigger failed: {e!r}")
 
 
-async def _router_reboot(file_basename: str, empty_count: int) -> None:
+async def _router_reboot(file_basename: str, reason: str) -> None:
     global _router_reboot_running
     mention = f" {USERNAME}" if USERNAME else ""
     try:
-        window_min = int(round(ROUTER_REBOOT_WINDOW_SECONDS / 60))
-        logger.warning(f"[{file_basename}] {empty_count} empty recordings within {window_min} min — rebooting router.")
+        logger.warning(f"[{file_basename}] Empty recordings ({reason}) — rebooting router.")
         # Notice first: the reboot takes the internet down for ~1-2 min.
         try:
             await asyncio.wait_for(_send_route_alert(
-                f"\U0001F504 Порожняка: {empty_count} шт за {window_min} хв. "
-                f"Пробуєм перезавантажити роутер {mention}"), timeout=30)
+                f"\U0001F504 Порожняка: {reason}. "
+                f"Пробуєм перезавантажити роутер{mention}"), timeout=30)
         except Exception as e:
             logger.warning(f"Router reboot notice not sent ({e!r}); rebooting anyway.")
         from router_control import reboot_router
