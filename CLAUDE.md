@@ -55,6 +55,7 @@ There is no automated test suite. Validation is done via `tools/validate_log_rep
 | `person_id.py` | Intel OpenVINO ReID model, gallery embedding with disk caching (keyed by gallery path + model path) and incremental rebuild (per-file signatures), negative gallery support, cosine similarity matching |
 | `path_utils.py` | Timestamp extraction from video filenames |
 | `router_control.py` | Huawei WS5200 router web-API client (stdlib only): SCRAM login + `reboot.cgi`. Used by the empty-recording auto-reboot; CLI `--check` / `--reboot` |
+| `camera_monitor.py` | Camera LAN reachability (stdlib only): TCP+TLS probe every 60 s, router cross-check, offline/back Telegram alerts, `get_status()` for the dashboard; CLI `--check` |
 | `worker/client.py` | Master-side worker dispatch: async HTTP, health check with caching over primary/fallback routes (`WORKER_URL` / `WORKER_URL_FALLBACK`), background health monitor, wait-for-wake after WOL, local fallback (lazy YOLO load), log replay with `[W]` tagging, Wake-on-LAN |
 | `worker/server.py` | FastAPI worker server: path translation (Windows↔Linux), video copy, detect_motion, result copy back to CIFS, gallery cache pre-warming (skipped on battery) |
 | `worker/nas_failover.sh` | Worker-side bash service: switches the `mnt-nas.mount` CIFS source to the master's Wi-Fi IP when the direct link is down (runtime drop-in under `/run`), fails back when stable; idles on battery |
@@ -76,6 +77,7 @@ analyze-video/
 ├── telegram_notification.py, person_id.py        # core pipeline
 ├── path_utils.py                                 # utility
 ├── router_control.py                             # router reboot via web API (stdlib only)
+├── camera_monitor.py                             # camera LAN reachability probe + alerts (stdlib only)
 ├── config/                                       # runtime configuration files
 │   ├── roi.json, roi-1080p.json, roi-4k.json     # ROI polygons
 │   ├── tracker.yaml                              # ByteTrack/BoTSORT config
@@ -99,6 +101,7 @@ analyze-video/
     ├── processing_ledger.json                    # file processing status tracker
     ├── tesla_soc.txt                             # Tesla SoC cache
     ├── router_reboot.json                        # router auto-reboot history (cooldown / daily cap)
+    ├── camera_status.json                        # camera monitor state (status, outages, queued alerts)
     └── YYYYMMDD/                                 # daily dirs with highlight clips, frames, ReID crops
 ```
 
@@ -179,6 +182,20 @@ Empty recordings mean the router's Wi-Fi is failing, and the worker can't fix it
 `main.handle_event` calls `note_empty_for_router_reboot` after each `empty` notification. It triggers when `ROUTER_REBOOT_EMPTY_COUNT` (default `2`) empties land within `ROUTER_REBOOT_WINDOW_SECONDS` (default `1800`), **or** when `ROUTER_REBOOT_CONSECUTIVE_COUNT` (default = `ROUTER_REBOOT_EMPTY_COUNT`, `0` = off) empties arrive in a row over any time span — at night the camera sends only 1-2 videos/hour so the window never fills, but while the Wi-Fi is broken no good upload lands in between. Any non-empty file (`note_upload_ok_for_router_reboot`, called as soon as the size check passes) resets the streak; the streak is persisted with the reboot history so a restart mid-night doesn't lose it, and it resets after a reboot. It sends a plain-text Ukrainian Telegram notice with the `USERNAME` mention **first** (the reboot takes the internet down for ~1-2 min; later messages go through the outbox), then runs `reboot_router` in a thread (fire-and-forget task, never blocks the pipeline). On failure (e.g. wrong credentials) a ⚠️ alert with the mention is sent. Limits stop a reboot loop when the camera, not the router, is at fault: `ROUTER_REBOOT_COOLDOWN_SECONDS` (default `7200`) and `ROUTER_REBOOT_MAX_PER_DAY` (default `3`, rolling 24h). Attempts are recorded **before** the call (a failed attempt still counts) in `ROUTER_REBOOT_STATE_FILE` (default `temp/router_reboot.json`, `{"reboots": [...], "empty_streak": n}`) so restarts don't reset the limits. Empties seen while blocked stay in the window and the streak, so the first empty after the cooldown can trigger immediately if the outage persists. The notice says "N шт за 30 хв" (window rule) or "N шт поспіль" (streak rule).
 
 Key env vars (master): `ROUTER_REBOOT_ENABLED` (default `false`), `ROUTER_URL` (default `http://192.168.1.1`), `ROUTER_USERNAME` / `ROUTER_PASSWORD`, or `ROUTER_SECRET_FILE` (file with `username=` / `password=` lines).
+
+### Camera Monitor (`camera_monitor.py`)
+
+The master probes the camera (Reolink E1 Zoom, static `192.168.1.42`) on its LAN address every `CAMERA_CHECK_INTERVAL` (default `60` s): TCP connect **plus a TLS handshake** on `CAMERA_PORT` (`443`, `CAMERA_PROBE=tls`; `tcp` = connect only). The handshake matters — a hung Reolink still SYN-ACKs from its kernel while the web server is dead. No login: Reolink has few session slots and locks out on failed logins. ICMP isn't used (unknown whether the camera answers; Windows ping needs a subprocess with localized output). The TLS context accepts any cert/old ciphers (`SECLEVEL=0`) — only handshake completion counts.
+
+- **Master-side fault guard.** When the camera fails, the router (host of `ROUTER_URL`, or `CAMERA_LAN_CHECK=host[:port]`, `off` to disable) is TCP-probed too; if it fails as well, status becomes `unknown` (not judged), the failure streak is discarded and the offline clock restarts once the LAN is back. This also absorbs router reboots. An already-`offline` camera stays `offline`.
+- **Offline / back.** `offline` after `CAMERA_OFFLINE_AFTER_SECONDS` (default `300`) of continuous failures; `online` on the first good probe. Alerts (plain text + `USERNAME` mention, via `main._send_camera_alert`): "⚠️ Камера відпала о HH:MM :(" (time of the first failed probe) and "✅ Камера ожила! (валялась 47 хв)". Shorter failure streaks send nothing but are logged and kept as outage segments.
+- **Undeliverable alerts** stay in `pending_alerts` in the state file and are retried every cycle (oldest first, ` ⏳` suffix on late delivery, dropped after 24 h) — the camera outage may coincide with an internet outage. Not part of the video outbox.
+- **State** in `CAMERA_STATE_FILE` (default `temp/camera_status.json`): status, `since_ts`, `fail_since_ts`, `last_ok_ts`, `outages` (48 h, every failure streak incl. blips), `pending_alerts`. Written only on changes; live fields (`last_check_ts`, `latency_ms`, `lan_ok`, `detail`) are in memory. A restart neither re-alerts nor loses "offline since"; a camera that came back while the app was down gets its ✅ on the first probe.
+- **Not linked to the router auto-reboot** — deliberately separate issues.
+- Runs as `camera_monitor_loop` (task in `main()`, not in the critical `tasks` set; disabled when `CAMERA_HOST` is empty). Manual probe: `python camera_monitor.py --check [host]` (TCP, TLS, router).
+- **API.** `/api/monitoring` → `camera` (`get_status()` + `last_recording_ts`, newest ledger `detected_ts` — catches "answers on the LAN but stopped uploading"); `/api/camera` → the same block alone (cheap, polled by the app's Today screen); `/api/events/latest` → `camera_status` + `camera_offline_since` ("HH:MM" while offline) for the app's persistent notification. `null` when not monitored. The Android app shows a Camera card (24 h availability strip) on Monitoring, a red banner on the Today list while offline, and prefixes the persistent status notification with "⚠️ Камера відпала о HH:MM".
+
+Key env vars (master): `CAMERA_HOST` (e.g. `192.168.1.42`; empty = disabled), `CAMERA_PORT`, `CAMERA_PROBE`, `CAMERA_PROBE_TIMEOUT` (`5`), `CAMERA_CHECK_INTERVAL`, `CAMERA_OFFLINE_AFTER_SECONDS`, `CAMERA_LAN_CHECK`, `CAMERA_STATE_FILE`.
 
 ### Telegram Outbox
 
@@ -275,8 +292,9 @@ Enable via `ENABLE_LOG_DASHBOARD=true`. Default port: `8192`.
 | `GET /api/today/stats?day=` | Aggregated stats (status counts, gate counts, processing times, away/back intervals). For today, open away intervals get `dur` filled with elapsed time and an `ongoing: true` flag |
 | `GET /api/stats/overall` | Overall stats with per-day data, events heatmap, weekday heatmap. Heatmaps use the union of (log-file days, cached days) excluding today so the pattern window survives log retention; weekday cells include per-bin `away_occurrences` / `back_occurrences` |
 | `GET /api/stats/reid` | ReID auto-detection accuracy per day: TP/FP/FN, precision/recall/F1, average match score, 7-day MA. Each per-day entry also returns `events: [{video, hhmmss, kind: TP\|FP\|FN\|FPFN, score, crop_url}]` for the recognition-wall view. Persisted in `temp/reid_metrics_cache.json` (v3) and never pruned |
-| `GET /api/monitoring` | Master CPU/RAM/battery + `telegram_outbox_pending` + worker health proxy (incl. worker-reported `nas_route`/`nas_source`, plus master-side `route` (`primary`/`fallback`), `route_url`, `fallback_configured`) + recent processing ledger |
-| `GET /api/events/latest?since=` | Away/back events with current home/away status (for notifications). May include `next_prediction: {kind: "away"\|"back", predicted_hhmm, confidence, basis_count, basis_total, imminent}` when the same-weekday pattern has ≥4 samples, ≥30% confidence, and the predicted time is within a 3-hour horizon (back predictions also require ≥20 min after the away start) |
+| `GET /api/camera` | Camera reachability alone (`{camera: {...}\|null}`) — see Camera Monitor |
+| `GET /api/monitoring` | Master CPU/RAM/battery + `telegram_outbox_pending` + `camera` (see Camera Monitor) + worker health proxy (incl. worker-reported `nas_route`/`nas_source`, plus master-side `route` (`primary`/`fallback`), `route_url`, `fallback_configured`) + recent processing ledger |
+| `GET /api/events/latest?since=` | Away/back events with current home/away status (for notifications), plus `camera_status` / `camera_offline_since`. May include `next_prediction: {kind: "away"\|"back", predicted_hhmm, confidence, basis_count, basis_total, imminent}` when the same-weekday pattern has ≥4 samples, ≥30% confidence, and the predicted time is within a 3-hour horizon (back predictions also require ≥20 min after the away start) |
 | `POST /api/reid/copy` | Copy ReID crop to positive or negative gallery |
 | `GET /api/image/{basename}` | Serve images (crops, frames) from TEMP_DIR or VIDEO_FOLDER |
 | `GET /api/highlight/{basename}` | Serve highlight clips from TEMP_DIR daily dirs |

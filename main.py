@@ -458,6 +458,7 @@ from worker.client import (
 from telegram_notification import button_callback, send_notifications, reaction_callback, cleanup_temp_media, send_extra_frame_reply
 from path_utils import parse_datetime_from_path
 import re
+from camera_monitor import camera_monitor_loop
 
 # Initialize the Application
 try:
@@ -1520,6 +1521,11 @@ def _schedule_route_alert(kind: str) -> None:
     asyncio.create_task(_route_alert(kind), name=f"RouteAlert-{kind}")
 
 
+async def _send_camera_alert(text: str) -> None:
+    """Camera monitor alerts (camera_monitor.py), plain text with the USERNAME mention."""
+    await _send_route_alert(f"{text} {USERNAME}" if USERNAME else text)
+
+
 def on_worker_route_change(kind: str) -> None:
     """Called by worker.client from any thread; hands off to the event loop. Never raises."""
     loop = _route_alert_loop
@@ -2063,6 +2069,9 @@ async def main():
     set_route_change_callback(on_worker_route_change)
     # Delivers Telegram messages queued during long outages (also not in `tasks`).
     outbox_task = asyncio.create_task(telegram_outbox_flusher(stop_event), name="TelegramOutboxTask")
+    # Camera LAN reachability probe + Telegram alerts (CAMERA_HOST; also not in `tasks`).
+    camera_monitor_task = asyncio.create_task(camera_monitor_loop(stop_event, _send_camera_alert),
+                                              name="CameraMonitorTask")
     # Use task names for better debugging if needed
     telegram_task = asyncio.create_task(run_telegram_bot(stop_event), name="TelegramBotTask")
     watcher_task = asyncio.create_task(run_file_watcher(stop_event), name="FileWatcherTask")

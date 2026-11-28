@@ -1658,6 +1658,30 @@ def _worker_route_info() -> Dict:
         return {}
 
 
+def _camera_status(with_last_recording: bool = False) -> Optional[Dict]:
+    """Camera LAN reachability from the master's camera monitor (same process; falls back to its
+    state file). None when the monitor is disabled (CAMERA_HOST unset) or unavailable.
+    with_last_recording adds `last_recording_ts` (newest file in the processing ledger) — catches
+    "answers on the LAN but stopped uploading"."""
+    try:
+        import camera_monitor
+        status = camera_monitor.get_status()
+    except Exception:
+        return None
+    if status is not None and with_last_recording:
+        last = None
+        try:
+            with open(PROCESSING_LEDGER_PATH, "r") as f:
+                ledger = json.load(f)
+            seen = [v.get("detected_ts") or v.get("start_ts") for v in ledger.values() if isinstance(v, dict)]
+            seen = [t for t in seen if t]
+            last = max(seen) if seen else None
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+        status["last_recording_ts"] = last
+    return status
+
+
 def _telegram_outbox_pending() -> Optional[int]:
     """Number of Telegram messages waiting in the persistent outbox (None if unreadable)."""
     path = os.path.join(TEMP_DIR, "telegram_outbox.json")
@@ -2454,7 +2478,14 @@ def api_monitoring():
         except (OSError, ValueError):
             pass
 
-    return {"master": master, "worker": worker, "tesla": tesla, "ledger_recent": ledger_recent}
+    return {"master": master, "worker": worker, "tesla": tesla, "camera": _camera_status(True),
+            "ledger_recent": ledger_recent}
+
+
+@app.get("/api/camera")
+def api_camera():
+    """Camera reachability alone (cheap; polled by the app's Today screen). null = not monitored."""
+    return {"camera": _camera_status(True)}
 
 
 # ---------------------------------------------------------------------------
@@ -2662,6 +2693,13 @@ def compute_next_prediction(
     return None
 
 
+def _hhmm_or_none(ts) -> Optional[str]:
+    try:
+        return datetime.fromtimestamp(float(ts)).strftime("%H:%M") if ts else None
+    except Exception:
+        return None
+
+
 @app.get("/api/events/latest")
 def api_events_latest(since: Optional[str] = Query(default=None, description="ISO timestamp or HH:MM:SS")):
     day, entries, _metrics = _get_day_parsed()
@@ -2719,11 +2757,17 @@ def api_events_latest(since: Optional[str] = Query(default=None, description="IS
     except Exception:
         prediction = None
 
+    camera = _camera_status()
+
     return {
         "events": events,
         "current_status": current_status,
         "current_status_since": current_status_since,
         "next_prediction": prediction,
+        # Camera reachability for the app's persistent status notification (null = not monitored).
+        "camera_status": (camera or {}).get("status"),
+        "camera_offline_since": _hhmm_or_none((camera or {}).get("since_ts"))
+        if (camera or {}).get("status") == "offline" else None,
         "server_ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
 
