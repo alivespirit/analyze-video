@@ -54,6 +54,7 @@ There is no automated test suite. Validation is done via `tools/validate_log_rep
 | `telegram_notification.py` | Message delivery with retry logic, grouped notifications, inline callbacks for full video, media validation. Sends `no_person`/`no_significant_motion` as a single event-frame photo (downscaled) + description caption + "Глянути" button (gated by `SEND_INSIGNIFICANT_FRAMES`); falls back to the grouped text message when off. Respects `KEEP_HIGHLIGHTS_CLIPS` for clip cleanup. `send_notifications(new_group=True)` starts a fresh group message (phone notification) — used for the first `empty` recording of an outage. |
 | `person_id.py` | Intel OpenVINO ReID model, gallery embedding with disk caching (keyed by gallery path + model path) and incremental rebuild (per-file signatures), negative gallery support, cosine similarity matching |
 | `path_utils.py` | Timestamp extraction from video filenames |
+| `router_control.py` | Huawei WS5200 router web-API client (stdlib only): SCRAM login + `reboot.cgi`. Used by the empty-recording auto-reboot; CLI `--check` / `--reboot` |
 | `worker/client.py` | Master-side worker dispatch: async HTTP, health check with caching over primary/fallback routes (`WORKER_URL` / `WORKER_URL_FALLBACK`), background health monitor, wait-for-wake after WOL, local fallback (lazy YOLO load), log replay with `[W]` tagging, Wake-on-LAN |
 | `worker/server.py` | FastAPI worker server: path translation (Windows↔Linux), video copy, detect_motion, result copy back to CIFS, gallery cache pre-warming (skipped on battery) |
 | `worker/nas_failover.sh` | Worker-side bash service: switches the `mnt-nas.mount` CIFS source to the master's Wi-Fi IP when the direct link is down (runtime drop-in under `/run`), fails back when stable; idles on battery |
@@ -74,6 +75,7 @@ analyze-video/
 ├── main.py, detect_motion.py, analyze_video.py   # core pipeline
 ├── telegram_notification.py, person_id.py        # core pipeline
 ├── path_utils.py                                 # utility
+├── router_control.py                             # router reboot via web API (stdlib only)
 ├── config/                                       # runtime configuration files
 │   ├── roi.json, roi-1080p.json, roi-4k.json     # ROI polygons
 │   ├── tracker.yaml                              # ByteTrack/BoTSORT config
@@ -96,6 +98,7 @@ analyze-video/
 └── temp/                                         # runtime temp files, caches, and daily dirs
     ├── processing_ledger.json                    # file processing status tracker
     ├── tesla_soc.txt                             # Tesla SoC cache
+    ├── router_reboot.json                        # router auto-reboot history (cooldown / daily cap)
     └── YYYYMMDD/                                 # daily dirs with highlight clips, frames, ReID crops
 ```
 
@@ -168,6 +171,14 @@ Tesla State of Charge is fetched by a periodic scheduler in `main.py` (`tesla_so
 ### Empty Recordings (`empty` status)
 
 When the router's Wi-Fi misbehaves the camera uploads near-empty files (≤~100 KB instead of MBs). After the stability wait, `main.handle_event` classifies a file of `≤ EMPTY_VIDEO_MAX_BYTES` (default `200000` — kept low because legit 640x360/896x512 low-res clips can be small; `0` = only 0-byte files) as status `empty` — after one re-check `EMPTY_VIDEO_CONFIRM_SECONDS` (default `20`) later, so a stalled-but-resuming upload isn't misclassified. `empty` skips motion detection (and the worker/WOL wait) entirely, logs `... Status: empty` (picked up by the dashboard), runs in the fast lane, and `analyze_video` returns a "📭 Порожнє відео (N КБ)" line. It goes into the grouped text message, but the first `empty` of an outage (no other `empty` within `EMPTY_ALERT_GAP_SECONDS`, default `1800`) starts a **new** group message (`send_notifications(new_group=True)`) with the `USERNAME` mention appended, so the phone gets a notification; later ones join silently (no mention — mentions in message edits don't notify). `wait_for_file_stable` returns the stable size and gives up on a file still at 0 bytes after `ZERO_SIZE_FILE_TIMEOUT_SECONDS` (default `300`) — previously it waited forever. The Android app doesn't know `empty` yet: it renders it with the generic unknown colour/label (every `when` has an `else`).
+
+### Router Auto-Reboot (`empty` recordings)
+
+Empty recordings mean the router's Wi-Fi is failing, and the worker can't fix it (it's on that Wi-Fi), so the master — cabled to the router — reboots it via `router_control.py`, which drives the router's own web-UI JSON API with stdlib only (`urllib`/`hashlib`/`hmac`; nothing to install on the master): `GET /html/index.html` for the session cookie + CSRF meta tags → SCRAM-SHA256 login (`/api/system/user_login_nonce` → `/api/system/user_login_proof`, server signature verified) → `POST /api/service/reboot.cgi`. Every POST carries `{"csrf": {...}}` and each response returns the next token pair. Quirk: Huawei's CryptoJS `HmacSHA256(message, key)` takes (message, key), so `hmac(saltPwd, "Client Key")` is HMAC keyed by `"Client Key"`. This firmware (11.0.3.10) has no `rebootplan`/`delayreboot` (404). Manual use: `python router_control.py --check` (login/logout only) or `--reboot`.
+
+`main.handle_event` calls `note_empty_for_router_reboot` after each `empty` notification. When `ROUTER_REBOOT_EMPTY_COUNT` (default `2`) empties land within `ROUTER_REBOOT_WINDOW_SECONDS` (default `1800`), it sends a plain-text Ukrainian Telegram notice with the `USERNAME` mention **first** (the reboot takes the internet down for ~1-2 min; later messages go through the outbox), then runs `reboot_router` in a thread (fire-and-forget task, never blocks the pipeline). On failure (e.g. wrong credentials) a ⚠️ alert with the mention is sent. Limits stop a reboot loop when the camera, not the router, is at fault: `ROUTER_REBOOT_COOLDOWN_SECONDS` (default `7200`) and `ROUTER_REBOOT_MAX_PER_DAY` (default `3`, rolling 24h). Attempts are recorded **before** the call (a failed attempt still counts) in `ROUTER_REBOOT_STATE_FILE` (default `temp/router_reboot.json`) so restarts don't reset the limits. Empties seen while blocked stay in the window, so the first empty after the cooldown can trigger immediately if the outage persists.
+
+Key env vars (master): `ROUTER_REBOOT_ENABLED` (default `false`), `ROUTER_URL` (default `http://192.168.1.1`), `ROUTER_USERNAME` / `ROUTER_PASSWORD`, or `ROUTER_SECRET_FILE` (file with `username=` / `password=` lines).
 
 ### Telegram Outbox
 
