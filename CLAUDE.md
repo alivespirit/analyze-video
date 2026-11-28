@@ -36,7 +36,7 @@ There is no automated test suite. Validation is done via `tools/validate_log_rep
 **Executor lanes** (critical design choice):
 - `motion_executor`: ThreadPoolExecutor(max_workers=1) — CPU-bound local motion detection runs serially
 - The analysis stage runs in one of **three status-routed lanes** (separate pools so they can't head-of-line block each other; each pool size is the rate-limiter for its resource):
-  - `fast_executor` (`FAST_ANALYSIS_WORKERS`, default 4) — instant work: `no_motion`, `gate_crossing` (pure formatting, no external call)
+  - `fast_executor` (`FAST_ANALYSIS_WORKERS`, default 4) — instant work: `no_motion`, `gate_crossing`, `empty` (pure formatting, no external call)
   - `llm_executor` (`LOCAL_LLM_MAX_WORKERS`, default 1) — `no_person`, `no_significant_motion` (local Ollama vision LLM; the worker's single GPU serializes, so 1)
   - `gemini_executor` (`GEMINI_MAX_WORKERS`, default 1) — `significant_motion`, `error` (Gemini API; small to stay under RPM quota; off-peak these return instant placeholders)
   - Routing is by `motion_result['status']` in `main.py`'s process loop. Net effect: a `gate_crossing` returns instantly even while several `no_person` clips sit in the local LLM, and Gemini runs **in parallel** with the local LLM instead of behind it.
@@ -51,16 +51,17 @@ There is no automated test suite. Validation is done via `tools/validate_log_rep
 | `detect_motion.py` | Core vision: background subtraction, YOLO tracking (OpenVINO), gate crossing detection, ReID triggering, highlight clip generation, car speed estimation |
 | `analyze_video.py` | Gemini API calls with dynamic model selection (time-based Pro vs Flash), fallback chains, prompt loading from `config/prompt.txt`. Routes `no_person`/`no_significant_motion` videos to the local vision model (`analyze_frame.py`) instead of Gemini |
 | `analyze_frame.py` | Local frame description via Ollama (qwen3-vl on the worker GPU). Analyzes saved event frames for low-motion videos; English output from `config/prompt_frame.txt`. Falls back to a placeholder when Ollama is unavailable |
-| `telegram_notification.py` | Message delivery with retry logic, grouped notifications, inline callbacks for full video, media validation. Sends `no_person`/`no_significant_motion` as a single event-frame photo (downscaled) + description caption + "Глянути" button (gated by `SEND_INSIGNIFICANT_FRAMES`); falls back to the grouped text message when off. Respects `KEEP_HIGHLIGHTS_CLIPS` for clip cleanup. |
-| `person_id.py` | Intel OpenVINO ReID model, gallery embedding with disk caching (keyed by gallery path + model path), negative gallery support, cosine similarity matching |
+| `telegram_notification.py` | Message delivery with retry logic, grouped notifications, inline callbacks for full video, media validation. Sends `no_person`/`no_significant_motion` as a single event-frame photo (downscaled) + description caption + "Глянути" button (gated by `SEND_INSIGNIFICANT_FRAMES`); falls back to the grouped text message when off. Respects `KEEP_HIGHLIGHTS_CLIPS` for clip cleanup. `send_notifications(new_group=True)` starts a fresh group message (phone notification) — used for the first `empty` recording of an outage. |
+| `person_id.py` | Intel OpenVINO ReID model, gallery embedding with disk caching (keyed by gallery path + model path) and incremental rebuild (per-file signatures), negative gallery support, cosine similarity matching |
 | `path_utils.py` | Timestamp extraction from video filenames |
-| `worker/client.py` | Master-side worker dispatch: async HTTP, health check with caching, local fallback (lazy YOLO load), log replay with `[W]` tagging, Wake-on-LAN |
-| `worker/server.py` | FastAPI worker server: path translation (Windows↔Linux), video copy, detect_motion, result copy back to CIFS, gallery cache pre-warming |
+| `worker/client.py` | Master-side worker dispatch: async HTTP, health check with caching over primary/fallback routes (`WORKER_URL` / `WORKER_URL_FALLBACK`), background health monitor, wait-for-wake after WOL, local fallback (lazy YOLO load), log replay with `[W]` tagging, Wake-on-LAN |
+| `worker/server.py` | FastAPI worker server: path translation (Windows↔Linux), video copy, detect_motion, result copy back to CIFS, gallery cache pre-warming (skipped on battery) |
+| `worker/nas_failover.sh` | Worker-side bash service: switches the `mnt-nas.mount` CIFS source to the master's Wi-Fi IP when the direct link is down (runtime drop-in under `/run`), fails back when stable; idles on battery |
 | `tools/log_dashboard/app.py` | FastAPI dashboard: HTML log viewer + JSON API for Android app (per-video summaries, stats, monitoring, events, image/clip serving, ReID gallery management) |
 
 ### Data Flow
 
-1. `main.py` watchdog detects new `.mp4` → checks worker availability
+1. `main.py` watchdog detects new `.mp4` → waits for a stable size → near-empty files become status `empty` (no motion detection) → otherwise checks worker availability (waiting for a waking worker after a recent WOL)
 2. If worker available: async HTTP dispatch to `worker/server.py`; otherwise queues to `motion_executor` locally
 3. `detect_motion.py` returns result dict with status, clip path, person/car counts, crossing info, ReID results
 4. `analyze_video.py` decides whether to call Gemini based on motion status and time of day
@@ -82,8 +83,11 @@ analyze-video/
 │   ├── server.py                                 # FastAPI worker server
 │   ├── client.py                                 # master-side dispatch client + WOL
 │   ├── worker.service                            # systemd unit
+│   ├── nas_failover.sh, nas-failover.service     # NAS mount failover (ethernet ↔ Wi-Fi)
 │   └── requirements.txt                          # worker-only dependencies
 ├── tools/                                        # dev/ops utilities
+│   ├── deploy_master.sh                          # safe remote deploy to the master over the NAS
+│   ├── empty_size_report.py                      # calibrate EMPTY_VIDEO_MAX_BYTES from logs
 │   └── log_dashboard/                            # HTML dashboard + JSON API
 │       ├── app.py                                # FastAPI app (HTML routes + /api/* JSON routes)
 │       ├── templates/                            # Jinja2 HTML templates
@@ -111,7 +115,7 @@ analyze-video/
 
 Motion detection can be offloaded to a worker machine over HTTP (`worker/server.py`, FastAPI). The master dispatches asynchronously via `worker/client.py` and falls back to local processing if the worker is unavailable. Worker logs are replayed into the master log with `[W]` inserted after the `[filename]` bracket. See `worker/README.md` for setup.
 
-Key worker env vars: `WORKER_ENABLED`, `WORKER_URL`, `WORKER_TIMEOUT`, `WORKER_MIN_BATTERY`.
+Key worker env vars: `WORKER_ENABLED`, `WORKER_URL`, `WORKER_URL_FALLBACK`, `WORKER_TIMEOUT`, `WORKER_MIN_BATTERY`.
 
 The worker `/health` endpoint reports: status, active/max tasks, battery percent, load averages (1m/5m/15m), memory usage, and CPU temperature (Package id 0 from coretemp).
 
@@ -120,6 +124,14 @@ The worker `/health` endpoint reports: status, active/max tasks, battery percent
 The master can automatically wake the worker when power is restored. When the worker health check fails and the master is plugged in (AC power), a WOL magic packet is sent via the configured network interface with a 5-minute cooldown between attempts. Implemented in `worker/client.py`.
 
 Key env vars: `WORKER_WAKE_ON_LAN` (bool, default false), `WORKER_WAKE_ON_LAN_MAC` (MAC address), `WORKER_WAKE_ON_LAN_IFACE_IP` (bind IP for WOL broadcast, default `10.0.0.1`).
+
+WOL also requires the master battery to be at least `WORKER_WAKE_ON_LAN_MIN_MASTER_BATTERY` % (default `30`, `0` = AC only): after a blackout the worker is likely as drained as the master, and waking it at a few % risks it suspending again immediately.
+
+A background `worker_monitor_loop` (started in `main.py`, not part of the critical `tasks` set) re-runs the health check every `WORKER_MONITOR_INTERVAL` s (default `60`, `0` = off), so WOL fires soon after power returns even when no videos arrive. Failures from the monitor log at DEBUG; online/offline transitions still log. When a video finds the worker down within `WORKER_WOL_WAIT_SECONDS` (default `120`) of a WOL packet, `wait_for_worker_wake` polls `/health` asynchronously before falling back to local — only for the first `WORKER_WOL_WAIT_MAX_ATTEMPTS` (default `3`) WOL attempts of an outage. The WOL send itself (`_send_wol_packet` / `try_wol_if_needed`: AC check + 5-min cooldown) is the lifeline for a remote site with no physical access — change it only with great care.
+
+### Dual-Route Failover
+
+`WORKER_URL_FALLBACK` (master, default empty) is a second URL for the same worker (its Wi-Fi IP via the router). `_check_worker_health` tries `WORKER_URL` then the fallback; the first that answers becomes the active route (`get_worker_url()`), used by dispatch and the dashboard health proxy. WOL is only sent when all routes fail. On the worker, `worker/nas_failover.sh` (systemd `nas-failover.service`) switches `mnt-nas.mount`'s CIFS source to the master's Wi-Fi IP via a `/run` drop-in when the direct link is down, and fails back when it's stable and the worker is idle. See `worker/README.md`.
 
 ### Highlight Clips and Daily Directories
 
@@ -147,7 +159,13 @@ Tesla State of Charge is fetched by a periodic scheduler in `main.py` (`tesla_so
 
 ### ReID Gallery Cache
 
-`person_id.py` caches gallery embeddings as NPZ files in `REID_CACHE_DIR` (default `temp/`). The cache filename includes a hash of both the gallery path and the model path, so master and worker (which use different ReID models) maintain separate cache files even when `REID_CACHE_DIR` points to shared NAS storage. The worker pre-warms its cache at startup and periodically via a background loop in `worker/server.py` (`GALLERY_PRECHECK_INTERVAL`, default 60 s).
+`person_id.py` caches gallery embeddings as NPZ files in `REID_CACHE_DIR` (default `temp/`). The cache filename includes a hash of both the gallery path and the model path, so master and worker (which use different ReID models) maintain separate cache files even when `REID_CACHE_DIR` points to shared NAS storage. The worker pre-warms its cache at startup and periodically via a background loop in `worker/server.py` (`GALLERY_PRECHECK_INTERVAL`, default 60 s; `0` = startup only). The periodic precheck is skipped while the worker is on battery (it compiles the ReID model and stats every gallery file over CIFS).
+
+**Incremental rebuild.** The NPZ also stores per-file `file_sigs` (`size|mtime_ns`, aligned with `paths`). When the gallery signature changes, unchanged files reuse their stored embeddings (from the in-memory cache, else the stale NPZ) and only new/changed files are read and embedded — adding one crop costs ~1 s instead of a ~3 min full re-read over CIFS (which used to exceed `WORKER_TIMEOUT` and push the video to local processing). The overall signature bytes are unchanged, so pre-existing NPZ files stay valid; a stale legacy NPZ without `file_sigs` triggers one full rebuild that upgrades it.
+
+### Empty Recordings (`empty` status)
+
+When the router's Wi-Fi misbehaves the camera uploads near-empty files (≤~100 KB instead of MBs). After the stability wait, `main.handle_event` classifies a file of `≤ EMPTY_VIDEO_MAX_BYTES` (default `200000` — kept low because legit 640x360/896x512 low-res clips can be small; `0` = only 0-byte files) as status `empty` — after one re-check `EMPTY_VIDEO_CONFIRM_SECONDS` (default `20`) later, so a stalled-but-resuming upload isn't misclassified. `empty` skips motion detection (and the worker/WOL wait) entirely, logs `... Status: empty` (picked up by the dashboard), runs in the fast lane, and `analyze_video` returns a "📭 Порожнє відео (N КБ)" line. It goes into the grouped text message, but the first `empty` of an outage (no other `empty` within `EMPTY_ALERT_GAP_SECONDS`, default `1800`) starts a **new** group message (`send_notifications(new_group=True)`) so the phone gets a notification; later ones join silently. `wait_for_file_stable` returns the stable size and gives up on a file still at 0 bytes after `ZERO_SIZE_FILE_TIMEOUT_SECONDS` (default `300`) — previously it waited forever. The Android app doesn't know `empty` yet: it renders it with the generic unknown colour/label (every `when` has an `else`).
 
 ### Restart Recovery
 
@@ -166,7 +184,8 @@ In production the master (native Windows 10) runs as a Windows service via **sha
   sc config AnalyzeVideo start= delayed-auto
   ```
 - **Dashboard firewall.** The service runs as LocalSystem under a *different* `python.exe` than any interactive run, so a previously-approved inbound rule doesn't apply — add one for the dashboard port or remote clients get `ERR_CONNECTION_TIMED_OUT` (silent drop, not refusal): `netsh advfirewall firewall add rule name="AnalyzeVideo Dashboard 8192" dir=in action=allow protocol=TCP localport=8192`. Set `LOG_DASHBOARD_HOST=0.0.0.0` so a boot-time or IP change can't strand the bind.
-- **Deploy cycle:** `sc stop AnalyzeVideo` → copy files → `sc start AnalyzeVideo` (clean), rather than relying on the file-watch restart under the supervisor.
+- **Deploy cycle:** `sc stop AnalyzeVideo` → copy files → `sc start AnalyzeVideo` (clean), rather than relying on the file-watch restart under the supervisor. When only remote access via the worker is available, use `bash tools/deploy_master.sh <files>` on the worker (backup, staged `.new` + rename with `main.py` last, then a delayed in-place rewrite of `main.py` to trigger one restart). The self-watcher is watchdog's **`PollingObserver`** (5 s snapshots): a renamed-in file gets a new file ID and shows up as deleted+created, never `modified`, so renames and an immediate `touch` do **not** trigger a restart — only an in-place content write after the next snapshot does.
+- **Crash log.** shawl's `--no-log-cmd` discards stderr, so the top of `main.py` installs `sys.excepthook` / `threading.excepthook` hooks (stdlib-only, fully wrapped so they can never raise) that append uncaught exceptions to `crash.log` in `LOG_PATH`, falling back to the script directory (e.g. a crash before `.env` is loaded). Check `C:\NAS\logs\crash.log` and `C:\NAS\analyze-video\crash.log` when the app doesn't come back. A `SyntaxError` in `main.py` itself can't be caught this way — `deploy_master.sh` compile-checks first.
 
 ### Fast Processing Mode
 
@@ -258,5 +277,7 @@ User-facing messages, Telegram captions, and the Gemini prompt are in Ukrainian.
 - `tools/run_detect_motion.py` — Single video analysis CLI
 - `tools/validate_log_replay.py` — Batch re-analysis from logs
 - `tools/reid_gallery_dedupe.py` — Find duplicate ReID gallery images
+- `tools/empty_size_report.py` — Smallest recordings in the logs with their status (calibrate `EMPTY_VIDEO_MAX_BYTES`)
+- `tools/deploy_master.sh` — Remote deploy to the master's workdir over the NAS (compile check, backup, staged rename with `main.py` last, delayed in-place restart trigger)
 - `tools/finetuning/` — YOLO training and export scripts
 - `tools/log_dashboard/` — FastAPI web dashboard + JSON API for Android app (enable via `ENABLE_LOG_DASHBOARD=true`)

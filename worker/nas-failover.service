@@ -1,0 +1,13 @@
+[Unit]
+Description=Switch NAS mount between direct-ethernet and Wi-Fi master IPs
+After=network-online.target mnt-nas.automount
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/nas-failover loop
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

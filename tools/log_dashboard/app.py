@@ -841,6 +841,7 @@ STATUS_COLORS = {
     "significant_motion": "#6b52fa",    # blue
     "gate_crossing": "#22c55e",        # green
     "error": "#ef4444",               # red
+    "empty": "#db2777",               # pink — broken camera upload (router Wi-Fi)
 }
 
 # Severity → color mapping for badges
@@ -1596,7 +1597,14 @@ def _get_day_parsed(day_str: Optional[str] = None) -> Tuple[str, List[Dict], Dic
 def _fetch_worker_health_sync(timeout: float = 3.0) -> Dict:
     """Fetch worker health. Returns status dict or raises on failure."""
     import urllib.request
-    req = urllib.request.Request(f"{WORKER_URL}/health", method="GET")
+    url = WORKER_URL
+    try:
+        # Follow the master's active route (primary or WORKER_URL_FALLBACK).
+        from worker.client import get_worker_url
+        url = get_worker_url() or WORKER_URL
+    except Exception:
+        pass
+    req = urllib.request.Request(f"{url}/health", method="GET")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode())
 

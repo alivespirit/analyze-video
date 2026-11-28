@@ -238,11 +238,25 @@ def _run_gallery_precheck():
         _precheck_lock.release()
 
 
+def _on_battery() -> bool:
+    try:
+        b = psutil.sensors_battery()
+        return bool(b is not None and not b.power_plugged)
+    except Exception:
+        return False
+
+
 async def _gallery_precheck_loop():
     loop = asyncio.get_running_loop()
     await loop.run_in_executor(None, _run_gallery_precheck)  # immediate on startup
+    if GALLERY_PRECHECK_INTERVAL <= 0:
+        return  # startup-only; a stale cache is refreshed incrementally by the next video
     while True:
         await asyncio.sleep(GALLERY_PRECHECK_INTERVAL)
+        # Each precheck compiles the ReID model and stats every gallery file over CIFS —
+        # skip it on battery to keep the worker idle; the next video refreshes incrementally.
+        if _on_battery():
+            continue
         await loop.run_in_executor(None, _run_gallery_precheck)
 
 

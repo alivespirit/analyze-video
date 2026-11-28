@@ -1100,7 +1100,7 @@ async def send_extra_frame_reply(app, frame_path, caption, reply_to_message_id, 
     logger.info(f"[{file_basename}] Sent extra event-frame reply.")
 
 
-async def send_notifications(app, video_response, clip_path, file_path, file_basename, timestamp_text, preserve_media_on_failure: bool = False, allow_plain_fallback: bool = True, photo_frame: str | None = None):
+async def send_notifications(app, video_response, clip_path, file_path, file_basename, timestamp_text, preserve_media_on_failure: bool = False, allow_plain_fallback: bool = True, photo_frame: str | None = None, new_group: bool = False):
     """
     Sends Telegram notifications based on analysis results, including:
     - Animation or message with button for significant motion.
@@ -1120,6 +1120,9 @@ async def send_notifications(app, video_response, clip_path, file_path, file_bas
         photo_frame (str|None): Path to a single representative event frame (no_person / no_significant_motion).
             When set (and there is no highlight clip), the frame is sent as a standalone photo with
             video_response as its caption and a "Глянути" button, instead of joining the grouped message.
+        new_group (bool): For grouped (text) messages, start a new group message instead of editing
+            the current one — a new message notifies the phone, an edit doesn't. Used to alert on
+            the first `empty` recording of an outage.
     """
     global no_motion_group_message_id, no_motion_grouped_videos
 
@@ -1312,6 +1315,10 @@ async def send_notifications(app, video_response, clip_path, file_path, file_bas
 
         else: # --- This block now handles ALL non-significant videos without a photo frame ---
             video_info = {'text': video_response, 'callback': callback_file, 'timestamp': timestamp_text}
+
+            if new_group and no_motion_group_message_id:
+                logger.info(f"[{file_basename}] Starting a new message group (alert).")
+                no_motion_group_message_id = None
 
             if no_motion_group_message_id and len(no_motion_grouped_videos) < 4:
                 logger.info(f"[{file_basename}] Adding to existing insignificant message group.")

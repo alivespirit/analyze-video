@@ -24,6 +24,11 @@ logger = logging.getLogger()
 
 # --- Configuration (master .env) ---
 WORKER_URL = os.getenv("WORKER_URL", "http://10.0.0.2:8741")
+# Optional second route to the SAME worker (e.g. its Wi-Fi IP via the router), used when
+# the primary (direct-ethernet) route stops answering. Health checks always try WORKER_URL
+# first, so traffic returns to the primary route as soon as it works again. Empty = disabled
+# (behaviour identical to single-URL mode).
+WORKER_URL_FALLBACK = os.getenv("WORKER_URL_FALLBACK", "").strip()
 WORKER_ENABLED = os.getenv("WORKER_ENABLED", "false").lower() == "true"
 WORKER_TIMEOUT = float(os.getenv("WORKER_TIMEOUT", "120"))
 # Dispatch retry policy. The direct master<->worker link can briefly flap (NIC
@@ -45,12 +50,30 @@ WORKER_WAKE_ON_LAN_MAC = os.getenv("WORKER_WAKE_ON_LAN_MAC", "")
 WORKER_WAKE_ON_LAN_IFACE_IP = os.getenv("WORKER_WAKE_ON_LAN_IFACE_IP", "10.0.0.1")
 WORKER_WAKE_ON_LAN_BROADCAST_IP = os.getenv("WORKER_WAKE_ON_LAN_BROADCAST_IP", "10.0.0.255")
 _WOL_COOLDOWN_SECONDS = 300  # 5 minutes between WOL attempts
+# Master battery must be at least this % (in addition to being on AC) before WOL is sent.
+# Right after a blackout the worker's battery is likely as drained as the master's; waking
+# it at a few % risks it immediately suspending again on its low-battery action. The
+# periodic monitor keeps re-checking, so WOL fires once the master has charged past this.
+# 0 = only require AC (old behaviour).
+WORKER_WAKE_ON_LAN_MIN_MASTER_BATTERY = float(os.getenv("WORKER_WAKE_ON_LAN_MIN_MASTER_BATTERY", "30"))
 _last_wol_ts = 0.0
+# Background monitor: re-check health (and thus send WOL via the normal failure path) every
+# N seconds even when no videos arrive, so the worker is woken soon after power returns
+# instead of at the first morning video. 0 = disabled.
+WORKER_MONITOR_INTERVAL = float(os.getenv("WORKER_MONITOR_INTERVAL", "60"))
+# After a WOL packet, a new video waits up to this long for the worker to boot before
+# falling back to local processing. 0 = never wait (old behaviour).
+WORKER_WOL_WAIT_SECONDS = float(os.getenv("WORKER_WOL_WAIT_SECONDS", "120"))
+# Only wait for the first N WOL attempts of an outage — if the worker doesn't wake, later
+# videos stop paying the wait and go straight to local.
+WORKER_WOL_WAIT_MAX_ATTEMPTS = int(os.getenv("WORKER_WOL_WAIT_MAX_ATTEMPTS", "3"))
+_wol_attempts_since_online = 0
 
 # --- Cached health state ---
 _last_health_time = 0.0
 _last_health_ok = False
 _last_worker_battery = None  # last-seen worker battery percent
+_active_worker_url = WORKER_URL  # route that last answered /health
 
 # --- Lazy-loaded local detect_motion ---
 _detect_motion_fn = None
@@ -75,6 +98,18 @@ def get_worker_battery():
     return _last_worker_battery
 
 
+def get_worker_url():
+    """Return the worker base URL currently in use (primary or fallback route)."""
+    return _active_worker_url
+
+
+def _candidate_urls():
+    urls = [WORKER_URL]
+    if WORKER_URL_FALLBACK and WORKER_URL_FALLBACK != WORKER_URL:
+        urls.append(WORKER_URL_FALLBACK)
+    return urls
+
+
 def _send_wol_packet(mac_address: str):
     """Send Wake-on-LAN magic packet via the configured interface."""
     import socket
@@ -91,7 +126,7 @@ def _send_wol_packet(mac_address: str):
 
 def try_wol_if_needed():
     """Send WOL if enabled, master is plugged in, and cooldown has elapsed."""
-    global _last_wol_ts
+    global _last_wol_ts, _wol_attempts_since_online
     if not WORKER_WAKE_ON_LAN or not WORKER_WAKE_ON_LAN_MAC:
         return
     now = time.monotonic()
@@ -100,61 +135,154 @@ def try_wol_if_needed():
     try:
         import psutil
         battery = psutil.sensors_battery()
-        if battery and battery.power_plugged:
+        if battery and battery.power_plugged and battery.percent >= WORKER_WAKE_ON_LAN_MIN_MASTER_BATTERY:
             _send_wol_packet(WORKER_WAKE_ON_LAN_MAC)
             _last_wol_ts = now
             logger.info("Sent WOL packet to %s (master plugged in)", WORKER_WAKE_ON_LAN_MAC)
+            _wol_attempts_since_online += 1
+        elif battery and battery.power_plugged:
+            logger.debug("Skipping WOL: master battery %s%% < %s%%", battery.percent, WORKER_WAKE_ON_LAN_MIN_MASTER_BATTERY)
         else:
             logger.debug("Skipping WOL: master not plugged in")
     except Exception as e:
         logger.warning("WOL failed: %s", e)
 
 
-def _check_worker_health() -> bool:
+def _check_worker_health(log_failures: bool = True) -> bool:
     """Query GET /health with a short timeout. Returns True if worker is available.
 
-    On failure, retries once after a short delay before returning False, to avoid
-    marking the worker unavailable on a transient network blip.
+    Tries each route (WORKER_URL, then WORKER_URL_FALLBACK if set); the first one that
+    answers becomes the active route for dispatch. If no route answers, retries once after
+    a short delay before returning False (and sending WOL), to avoid marking the worker
+    unavailable on a transient network blip.
+
+    log_failures=False logs failures at DEBUG (used by the periodic monitor, so a long
+    outage doesn't write two warnings a minute).
     """
-    global _last_worker_battery
+    global _last_worker_battery, _active_worker_url
+    log_fail = logger.warning if log_failures else logger.debug
     for attempt in range(2):
-        try:
-            resp = httpx.get(f"{WORKER_URL}/health", timeout=2.0)
-            resp.raise_for_status()
-            data = resp.json()
-            if data.get("status") != "ok":
+        errors = []
+        for url in _candidate_urls():
+            try:
+                resp = httpx.get(f"{url}/health", timeout=2.0)
+                resp.raise_for_status()
+                data = resp.json()
+                status_ok = data.get("status") == "ok"
+                battery = data.get("battery_percent")
+            except Exception as e:
+                errors.append(e if len(_candidate_urls()) == 1 else f"{url}: {e!r}")
+                continue
+            if url != _active_worker_url:
+                logger.warning("Worker route switched: %s -> %s", _active_worker_url, url)
+                _active_worker_url = url
+            if not status_ok:
                 return False
-            battery = data.get("battery_percent")
             _last_worker_battery = battery
             if battery is not None and battery < WORKER_MIN_BATTERY:
                 logger.warning("Worker battery low (%s%%), skipping remote dispatch.", battery)
                 return False
             return True
-        except Exception as e:
-            if attempt == 0:
-                logger.warning("Worker health check failed: %r. Retrying...", e)
-                time.sleep(1.0)
-            else:
-                logger.warning("Worker health check failed: %r", e)
-                _last_worker_battery = None
-                try_wol_if_needed()
-                return False
+        err = errors[0] if len(errors) == 1 else errors
+        if attempt == 0:
+            log_fail("Worker health check failed: %r. Retrying...", err)
+            time.sleep(1.0)
+        else:
+            log_fail("Worker health check failed: %r", err)
+            _last_worker_battery = None
+            try_wol_if_needed()
+            return False
+    return False
 
 
-def worker_available() -> bool:
+def _record_health(ok: bool) -> None:
+    """Store a health result in the cache and log online/offline transitions."""
+    global _last_health_time, _last_health_ok, _wol_attempts_since_online
+    was_ok = _last_health_ok
+    _last_health_ok = ok
+    _last_health_time = time.monotonic()
+    if ok:
+        _wol_attempts_since_online = 0
+    if was_ok and not ok:
+        logger.warning("Worker became unavailable.")
+    elif not was_ok and ok:
+        logger.info("Worker is online (%s).", _active_worker_url)
+
+
+def worker_available(log_failures: bool = True) -> bool:
     """Cached health check. Re-checks at most every WORKER_HEALTH_CACHE_SECONDS."""
-    global _last_health_time, _last_health_ok
     now = time.monotonic()
     if now - _last_health_time < WORKER_HEALTH_CACHE_SECONDS:
         return _last_health_ok
-    was_ok = _last_health_ok
-    _last_health_ok = _check_worker_health()
-    _last_health_time = now
-    if was_ok and not _last_health_ok:
-        logger.warning("Worker became unavailable.")
-    elif not was_ok and _last_health_ok:
-        logger.info("Worker is online.")
+    _record_health(_check_worker_health(log_failures))
     return _last_health_ok
+
+
+def _wol_wait_remaining() -> float:
+    """Seconds left in the post-WOL boot window (0 if not waking / not worth waiting)."""
+    if WORKER_WOL_WAIT_SECONDS <= 0 or _last_wol_ts <= 0:
+        return 0.0
+    if _wol_attempts_since_online > WORKER_WOL_WAIT_MAX_ATTEMPTS:
+        return 0.0
+    return max(0.0, _last_wol_ts + WORKER_WOL_WAIT_SECONDS - time.monotonic())
+
+
+async def wait_for_worker_wake(label: str = "") -> bool:
+    """If a WOL packet was sent recently, wait (async) for the worker to come online.
+
+    Returns True as soon as the worker answers /health, False if no wake is in progress
+    or the boot window expires. Never raises — any error just means "don't wait".
+    """
+    try:
+        remaining = _wol_wait_remaining()
+        if remaining <= 0:
+            return False
+        prefix = f"[{label}] " if label else ""
+        logger.info(
+            "%sWorker wake-up in progress (WOL sent %.0fs ago), waiting up to %.0fs before local fallback.",
+            prefix, time.monotonic() - _last_wol_ts, remaining,
+        )
+        t0 = time.monotonic()
+        deadline = t0 + remaining
+        while time.monotonic() < deadline:
+            await asyncio.sleep(min(5.0, max(0.0, deadline - time.monotonic())))
+            if _last_health_ok:  # another waiter / the monitor already saw it come up
+                ok = True
+            else:
+                ok = await asyncio.get_running_loop().run_in_executor(None, _check_worker_health, False)
+            if ok:
+                _record_health(True)
+                logger.info("%sWorker woke up after %.0fs.", prefix, time.monotonic() - t0)
+                return True
+        logger.warning("%sWorker did not wake within %.0fs.", prefix, remaining)
+        return False
+    except Exception as e:
+        logger.warning("wait_for_worker_wake failed: %r", e)
+        return False
+
+
+async def worker_monitor_loop(stop_event: asyncio.Event) -> None:
+    """Periodically re-check worker health so WOL is sent even when no videos arrive.
+
+    Uses the normal health-check path (and therefore the existing WOL logic, master-on-AC
+    check and 5-minute cooldown). Failures are logged at DEBUG; online/offline transitions
+    are still logged. Runs forever; per-iteration errors are swallowed.
+    """
+    if not WORKER_ENABLED or WORKER_MONITOR_INTERVAL <= 0:
+        return
+    logger.info("Worker monitor started (interval %.0fs, routes: %s).",
+                WORKER_MONITOR_INTERVAL, ", ".join(_candidate_urls()))
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=WORKER_MONITOR_INTERVAL)
+            break  # stop_event set
+        except asyncio.TimeoutError:
+            pass
+        try:
+            ok = await asyncio.get_running_loop().run_in_executor(None, _check_worker_health, False)
+            _record_health(ok)
+        except Exception as e:
+            logger.warning("Worker monitor iteration failed: %r", e)
 
 
 def invalidate_worker_health():
@@ -260,7 +388,7 @@ async def detect_motion_remote_async(file_path, output_dir, fast_processing=Fals
         try:
             async with _new_worker_client() as client:
                 resp = await client.post(
-                    f"{WORKER_URL}/detect-motion",
+                    f"{get_worker_url()}/detect-motion",
                     json=payload,
                     timeout=httpx.Timeout(WORKER_TIMEOUT, connect=WORKER_CONNECT_TIMEOUT),
                 )
@@ -276,6 +404,13 @@ async def detect_motion_remote_async(file_path, output_dir, fast_processing=Fals
                     WORKER_DISPATCH_BACKOFF, e,
                 )
                 await asyncio.sleep(WORKER_DISPATCH_BACKOFF)
+                if WORKER_URL_FALLBACK:
+                    # Re-pick the route: if the direct link is still down, the retry goes
+                    # over the fallback route instead of hitting the dead one again.
+                    try:
+                        await asyncio.get_running_loop().run_in_executor(None, _check_worker_health, False)
+                    except Exception:
+                        pass
             else:
                 logger.warning(
                     "[%s] Worker dispatch failed after %d attempts: %r",

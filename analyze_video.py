@@ -111,6 +111,14 @@ def analyze_video(motion_result, video_path):
             'clip_path': None
         }
 
+    # --- Near-empty file (broken camera upload, usually the router's Wi-Fi) — no analysis ---
+    if detected_motion_status == "empty":
+        size_kb = int(round((motion_result.get('file_size') or 0) / 1024))
+        return {
+            'response': timestamp + f"\U0001F4ED *Порожнє відео* ({size_kb} КБ) — роутер капут",
+            'clip_path': None
+        }
+
     # --- Skip Gemini analysis for gate crossing events ---
     if detected_motion_status == "gate_crossing":
         logger.info(f"[{file_basename}] Skipping Gemini analysis (gate crossing).")

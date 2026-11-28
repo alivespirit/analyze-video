@@ -53,7 +53,7 @@ This project is a Python-based application that monitors a folder for new video 
 - **Person Re-Identification (ReID)**:
   - **Who Crossed?** On gate crossings, the system optionally runs person re-identification using Intel's `person-reidentification-retail-0288` (OpenVINO) against a gallery in `person_of_interest/`.
   - **Line-Centered Sampling**: Samples person crops near the gate line tolerance every N frames and compares normalized embeddings via cosine similarity.
-  - **Disk Cache**: Embeddings are cached to `temp/` so separate worker processes reuse precomputed vectors.
+  - **Disk Cache**: Embeddings are cached to `temp/` so separate worker processes reuse precomputed vectors. Rebuilds are incremental: after adding/removing gallery images only new or changed files are read and embedded (seconds instead of minutes over a network share); removed files drop out of the cache.
   - **Readable Output**: ReID score is appended to the Telegram message, and USERNAME is mentioned when a match exceeds the threshold. Optionally saves the best matching crops to the daily folder for manual review.
   - **Matched-Person Crop Targeting**: When multiple people cross the gate, crops belonging to the matched person are tagged with an `_m` filename suffix and reserved up to `REID_MATCHED_CROPS_MAX` slots in the saved top-K. Same-person crops are deduped via cosine similarity (`REID_SAME_PERSON_SIM`). AUTO_CONFIRM / AUTO_DECLINE flows and the manual confirm callbacks prefer matched-only crops, falling back to all crops when no `_m`-marked files are present.
   - **Per-Person Direction**: Each tracked entity's gate crossing direction (`up` / `down` / `both`) is recorded; the matched person's direction is used to drive the AUTO Reaction (Юху/Ех) even when other people cross in the opposite direction in the same video.
@@ -62,9 +62,11 @@ This project is a Python-based application that monitors a folder for new video 
   - Output filenames: `{video_stem}_pose_e{event}_p{display_id}_{direction}.mp4`. Clips are letterboxed to fixed even dimensions for libx264 compatibility.
   - Knobs: `POSE_MODEL_PATH`, `POSE_CONF_THRESHOLD`, `POSE_IMGSZ`, `POSE_CROP_PADDING`, `POSE_MAX_FRAMES_PER_PERSON`, `POSE_ABOVE_LINE_Y` (suppress crops whose bbox bottom falls below this Y, where pose quality degrades).
 - **Performance & Stability**:
-  - **Status-Routed Executor Lanes**: A single-worker pool handles CPU-bound motion detection, while the analysis stage is split across three independent pools routed by event status, so a slow lane never head-of-line blocks an instant one: `fast` (instant formatting — `no_motion`, `gate_crossing`), `llm` (local Ollama analysis — `no_person`, `no_significant_motion`), and `gemini` (Gemini API — `significant_motion`). Net effect: a gate crossing returns instantly while local-LLM clips are still processing, and Gemini runs in parallel with the local LLM rather than behind it. Pool sizes are set via `FAST_ANALYSIS_WORKERS` (default 2), `LOCAL_LLM_MAX_WORKERS` (default 1), and `GEMINI_MAX_WORKERS` (default 1).
+  - **Status-Routed Executor Lanes**: A single-worker pool handles CPU-bound motion detection, while the analysis stage is split across three independent pools routed by event status, so a slow lane never head-of-line blocks an instant one: `fast` (instant formatting — `no_motion`, `gate_crossing`, `empty`), `llm` (local Ollama analysis — `no_person`, `no_significant_motion`), and `gemini` (Gemini API — `significant_motion`). Net effect: a gate crossing returns instantly while local-LLM clips are still processing, and Gemini runs in parallel with the local LLM rather than behind it. Pool sizes are set via `FAST_ANALYSIS_WORKERS` (default 2), `LOCAL_LLM_MAX_WORKERS` (default 1), and `GEMINI_MAX_WORKERS` (default 1).
   - **Graceful Shutdown & Auto-Restart**: Automatically restarts the script if any of the Python files is modified, with robust shutdown logic.
   - **Battery Monitoring**: Appends battery status to notifications if the device is on battery power (requires `psutil`).
+  - **Empty Recording Alerts**: Near-empty uploads (a sign the camera's Wi-Fi/router is misbehaving) get status `empty` — no motion detection is run, and Telegram shows "📭 Порожнє відео (N КБ)". The first empty file of an outage starts a new message so the phone gets a notification. Knobs: `EMPTY_VIDEO_MAX_BYTES` (default `200000`), `EMPTY_VIDEO_CONFIRM_SECONDS` (`20`), `EMPTY_ALERT_GAP_SECONDS` (`1800`), `ZERO_SIZE_FILE_TIMEOUT_SECONDS` (`300`). Use `tools/empty_size_report.py <log dir>` to calibrate the threshold against real file sizes.
+  - **Crash Log**: Uncaught exceptions (including during startup, when a service wrapper discards stderr) are appended to `crash.log` in `LOG_PATH` (or next to `main.py` if `.env` isn't loaded yet).
   - **Low Hardware Requirements**: Optimized to be efficient without losing accuracy, tested on Intel Core m5 CPU with 8Gb of RAM.
 - **Enhanced Logging**:
   - **Custom Log Rotation**: Creates daily rotating log files with a clear `YYYY-MM-DD` naming convention.
@@ -249,6 +251,14 @@ sc stop AnalyzeVideo
 sc start AnalyzeVideo
 ```
 
+**Remote deploy (no console access to the master).** If the master's workdir is only reachable through the NAS share (e.g. mounted on the worker), use `tools/deploy_master.sh` from a clone on that machine:
+```bash
+bash tools/deploy_master.sh person_id.py worker/client.py main.py   # any list of files
+```
+It compile-checks the `.py` files, backs up the master's copies (+ `.env`) to `~/deploy_backups/<timestamp>/`, stages each file as `<file>.new` and verifies it byte-for-byte, renames them into place with `main.py` last, then triggers **one** restart with a delayed in-place rewrite of `main.py`. The delay matters: the self-watcher is watchdog's polling observer, which reports a renamed-in file as deleted+created (never "modified"), so neither the rename nor an immediate `touch` restarts the app. After a `.env`-only change, trigger the restart the same way (`cat main.py > <master>/main.py`), not with `touch`.
+
+**Crash log.** shawl's `--no-log-cmd` also discards tracebacks, so `main.py` appends any uncaught exception to `crash.log` in `LOG_PATH` (fallback: next to `main.py`). If the app doesn't come back after a change, check `C:\NAS\logs\crash.log` and `C:\NAS\analyze-video\crash.log`, plus shawl's log for exit codes. A syntax error in `main.py` itself can't be caught this way — the deploy script's compile check guards against that.
+
 **Verify:** `sc query AnalyzeVideo` shows `RUNNING`; `C:\NAS\logs\shawl` shows the command launching with no `os error 1920`; the app's normal log under `LOG_PATH` shows startup; and a test `.mp4` produces a Telegram notification.
 
 > **Power/boot caveat:** the service covers software-level recovery (boot start, crash restart). Physical auto-power-on after a *full battery drain* depends on a BIOS "Power On AC" option, which many laptops lack — verify it on your hardware; without it, a fully-drained shutdown needs a manual power-on.
@@ -259,17 +269,18 @@ sc start AnalyzeVideo
 
 1. **File Monitoring:**
    - `watchdog` recursively monitors the `VIDEO_FOLDER`. When a new `.mp4` file is detected, it waits for the file size to stabilize before queuing it for analysis.
+   - A file that is still near-empty (≤ `EMPTY_VIDEO_MAX_BYTES`) after a short re-check is classified `empty` and skips motion detection entirely (a broken camera upload, usually the router's Wi-Fi). A file stuck at 0 bytes is declared empty after `ZERO_SIZE_FILE_TIMEOUT_SECONDS`.
 
 2. **Processing Pipeline:**
    - **Video Analysis (CPU-Bound Task):** The video is passed to the `motion_executor`.
      - **Motion Detection:** OpenCV analyzes frames within a cropped ROI to find initial motion, filtering out noise.
      - **Object Tracking:** If significant motion is found, the custom-trained YOLOv12 model tracks objects (people, cars) across frames.
-       - **Event Classification:** The script determines the event type: `gate_crossing`, `significant_motion`, `no_significant_motion`, `no_person`, or `no_motion`.
+       - **Event Classification:** The script determines the event type: `gate_crossing`, `significant_motion`, `no_significant_motion`, `no_person`, or `no_motion` (plus `empty`, decided before motion detection, and `error`).
      - **Artifact Generation:** A highlight clip (.mp4) and optional snapshots (.jpg) may be created in the `temp/` directory.
      - **Person ReID (Gate Crossings):**
        - During tracking, the analyzer samples person crops near the line tolerance band every `REID_SAMPLING_STRIDE` frames.
        - After a gate crossing is confirmed, these crops are compared against gallery embeddings using Intel's `person-reidentification-retail-0288` model.
-       - Gallery embeddings are cached on disk at `temp/` per gallery path (configurable via `REID_CACHE_DIR`) to avoid recomputation across worker processes.
+       - Gallery embeddings are cached on disk at `temp/` per gallery path (configurable via `REID_CACHE_DIR`) to avoid recomputation across worker processes. When the gallery changes, only new/changed images are embedded; unchanged ones are reused and removed ones dropped.
        - If a positive match is found, the gate message includes `XX%` and (optionally) the best crop is saved to the daily output folder.
    - **AI Analysis (I/O-Bound Task):** The result is routed to one of three status-based executor lanes (see "Status-Routed Executor Lanes" above).
      - Gate crossings and no-motion events return instantly (pure formatting, no external call).
@@ -404,18 +415,24 @@ The worker machine runs `uvicorn worker.server:app` from the same `analyze-video
 
 The worker `/health` endpoint reports: status, active/max tasks, battery percent, load averages (1m/5m/15m), memory usage, and CPU temperature (Package id 0 from coretemp).
 
+The master re-checks worker health in the background every `WORKER_MONITOR_INTERVAL` seconds (default `60`, `0` = off), not only when a video arrives — so it notices (and wakes, see below) the worker even during quiet hours.
+
+**Second route (optional).** If master and worker are linked both directly and via the router, set `WORKER_URL_FALLBACK=http://<worker-wifi-ip>:8741`. Health checks try `WORKER_URL` first, then the fallback; dispatch and the dashboard follow whichever answered, and switch back as soon as the primary works. On the worker, `worker/nas_failover.sh` keeps the NAS mount working over the same fallback route — see [worker/README.md](worker/README.md#dual-route-failover-direct-ethernet--wi-fi).
+
 ### Wake-on-LAN
 
-The master can automatically wake the worker when power is restored. When the worker health check fails and the master is plugged in, a WOL magic packet is sent (with a 5-minute cooldown between attempts).
+The master can automatically wake the worker when power is restored. When a worker health check fails (including the periodic background check) and the master is plugged in **with at least `WORKER_WAKE_ON_LAN_MIN_MASTER_BATTERY`% battery** (default `30` — avoids waking a drained worker that would immediately suspend again), a WOL magic packet is sent, with a 5-minute cooldown between attempts. A video that arrives while a wake is in progress waits up to `WORKER_WOL_WAIT_SECONDS` (default `120`) for the worker to boot instead of falling back to local processing immediately (only for the first `WORKER_WOL_WAIT_MAX_ATTEMPTS`, default `3`, wakes of an outage).
 
 Master `.env`:
 ```env
 WORKER_WAKE_ON_LAN=true
 WORKER_WAKE_ON_LAN_MAC=XX:XX:XX:XX:XX:XX
-WORKER_WAKE_ON_LAN_IFACE_IP=YYY.YYY.YYY.YYY
+WORKER_WAKE_ON_LAN_IFACE_IP=YYY.YYY.YYY.YYY        # local IP to send from (default 10.0.0.1)
+# WORKER_WAKE_ON_LAN_BROADCAST_IP=10.0.0.255       # broadcast address (default 10.0.0.255)
+# WORKER_WAKE_ON_LAN_MIN_MASTER_BATTERY=30
 ```
 
-The packet is sent via the `10.0.0.1` interface (configurable in `worker/client.py`).
+Safe way to test WOL remotely: `sudo rtcwake -m mem -s 900` on the worker — WOL should wake it within a couple of minutes, and the RTC alarm wakes it after 15 min regardless.
 
 Worker setup (Ubuntu Server):
 ```bash

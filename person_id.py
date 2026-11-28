@@ -1,6 +1,7 @@
 import os
 import hashlib
 import logging
+import time
 import cv2
 import numpy as np
 from openvino import Core
@@ -12,6 +13,9 @@ logger = logging.getLogger()
 _GALLERY_CACHE: dict[str, list[np.ndarray]] = {}
 _GALLERY_PATH_CACHE: dict[str, list[str]] = {}
 _GALLERY_SIG_CACHE: dict[str, str] = {}
+# Per-file "size|mtime_ns" aligned with _GALLERY_PATH_CACHE — lets a rebuild reuse embeddings
+# of unchanged files and only embed new/changed ones (incremental rebuild).
+_GALLERY_FILESIG_CACHE: dict[str, list[str]] = {}
 _CACHE_DIR = os.environ.get("REID_CACHE_DIR", os.path.join(os.path.dirname(__file__), "temp"))
 
 
@@ -99,20 +103,26 @@ class PersonReID:
         current_count = len(files)
         latest_mtime = 0.0
         sig_hasher = hashlib.sha1()
+        file_sigs: dict[str, str] = {}  # filename -> "size|mtime_ns"
         for f in files:
             try:
                 path = os.path.join(gallery_path, f)
                 st = os.stat(path)
                 latest_mtime = max(latest_mtime, st.st_mtime)
+                fsig = f"{int(st.st_size)}|{int(getattr(st, 'st_mtime_ns', int(st.st_mtime * 1_000_000_000)))}"
+                file_sigs[f] = fsig
+                # Same bytes as before ("name|size|mtime_ns\n"), so existing caches stay valid.
                 sig_hasher.update(f.encode("utf-8", errors="ignore"))
                 sig_hasher.update(b"|")
-                sig_hasher.update(str(int(st.st_size)).encode("ascii", errors="ignore"))
-                sig_hasher.update(b"|")
-                sig_hasher.update(str(int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))).encode("ascii", errors="ignore"))
+                sig_hasher.update(fsig.encode("ascii", errors="ignore"))
                 sig_hasher.update(b"\n")
             except Exception:
                 continue
         current_sig = sig_hasher.hexdigest()
+
+        def _aligned_sigs(paths):
+            # Valid only when the cache signature matches the current listing.
+            return [file_sigs.get(os.path.basename(p), "") for p in paths]
 
         cached = _GALLERY_CACHE.get(gallery_path)
         cached_paths = _GALLERY_PATH_CACHE.get(gallery_path)
@@ -122,8 +132,13 @@ class PersonReID:
             logger.debug("%sReID: Gallery cache hit (in-memory): %d vectors from %s.", self._lp(), len(cached), gallery_path)
             return (cached, cached_paths) if with_paths else cached
 
+        # Embeddings we may reuse on rebuild: abs path -> (file_sig, vector).
+        reuse: dict[str, tuple[str, np.ndarray]] = {}
+        cached_fsigs = _GALLERY_FILESIG_CACHE.get(gallery_path)
         if cached is not None and cached_paths is not None and len(cached) == len(cached_paths) and cached_sig is not None and cached_sig != current_sig:
             rebuild_reason = "gallery changed since in-memory cache was built"
+            if cached_fsigs is not None and len(cached_fsigs) == len(cached_paths):
+                reuse = {p: (fs, v) for p, fs, v in zip(cached_paths, cached_fsigs, cached) if fs}
 
         if os.path.exists(cache_npz):
             try:
@@ -133,6 +148,7 @@ class PersonReID:
                     paths_arr = data["paths"] if "paths" in data.files else None
                     saved_count = int(data["count"]) if "count" in data.files else (vectors.shape[0] if vectors is not None else 0)
                     saved_sig = str(data["signature"]) if "signature" in data.files else None
+                    saved_fsigs = [str(x) for x in data["file_sigs"]] if "file_sigs" in data.files else None
 
                 # Backward-compatible refresh logic:
                 # - Prefer exact signature match for correctness.
@@ -146,16 +162,32 @@ class PersonReID:
                         _GALLERY_CACHE[gallery_path] = vectors_list
                         _GALLERY_PATH_CACHE[gallery_path] = paths_list
                         _GALLERY_SIG_CACHE[gallery_path] = current_sig
+                        _GALLERY_FILESIG_CACHE[gallery_path] = _aligned_sigs(paths_list)
                         return (vectors_list, paths_list) if with_paths else vectors_list
+                # Stale npz: its per-file sigs (if saved) still let unchanged files be reused.
+                if not reuse and vectors is not None and paths_arr is not None and saved_fsigs is not None \
+                        and len(saved_fsigs) == vectors.shape[0] == paths_arr.shape[0]:
+                    reuse = {str(paths_arr[i]): (saved_fsigs[i], vectors[i]) for i in range(vectors.shape[0]) if saved_fsigs[i]}
             except Exception:
                 pass
 
         logger.info("%sReID: Building gallery embeddings from images in %s (%s).", self._lp(), gallery_path, rebuild_reason)
 
+        t0 = time.monotonic()
         vectors_list: list[np.ndarray] = []
         paths_list: list[str] = []
+        fsigs_list: list[str] = []
+        reused = 0
         for filename in files:
             path = os.path.join(gallery_path, filename)
+            fsig = file_sigs.get(filename, "")
+            old = reuse.get(path)
+            if old is not None and fsig and old[0] == fsig:
+                vectors_list.append(old[1])
+                paths_list.append(path)
+                fsigs_list.append(fsig)
+                reused += 1
+                continue
             img = cv2.imread(path)
             if img is None:
                 continue
@@ -163,11 +195,15 @@ class PersonReID:
                 vec = self.get_embedding(img)
                 vectors_list.append(vec)
                 paths_list.append(path)
+                fsigs_list.append(fsig)
             except Exception:
                 continue
+        logger.info("%sReID: Gallery embeddings ready: %d reused, %d embedded in %.1fs.",
+                    self._lp(), reused, len(vectors_list) - reused, time.monotonic() - t0)
         _GALLERY_CACHE[gallery_path] = vectors_list
         _GALLERY_PATH_CACHE[gallery_path] = paths_list
         _GALLERY_SIG_CACHE[gallery_path] = current_sig
+        _GALLERY_FILESIG_CACHE[gallery_path] = fsigs_list
         if len(vectors_list) > 0:
             try:
                 vectors_array = np.stack(vectors_list)
@@ -177,6 +213,7 @@ class PersonReID:
                     paths=np.array(paths_list),
                     count=len(vectors_list),
                     signature=np.array(current_sig),
+                    file_sigs=np.array(fsigs_list),
                 )
             except Exception:
                 pass

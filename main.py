@@ -1,4 +1,74 @@
+# --- Crash logger: keep this block FIRST, stdlib-only, and never let it raise ----------------
+# The Windows service wrapper (shawl --no-log-cmd) discards stderr, so an uncaught exception
+# during startup (bad import, bad .env value, ...) would otherwise leave no trace at all.
+# Append any uncaught exception — main thread or other threads — to crash.log in LOG_PATH
+# (falls back to this script's directory if LOG_PATH isn't loaded yet / isn't writable).
+# Then hand off to the previous hook, so behaviour is otherwise unchanged.
 import os
+import sys
+import threading
+import traceback
+
+
+def _write_crash_log(kind, exc_type, exc_value, exc_tb):
+    try:
+        if exc_type is not None and issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
+            return
+        import datetime as _dt
+        text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        header = (f"===== {_dt.datetime.now():%Y-%m-%d %H:%M:%S} {kind} "
+                  f"pid={os.getpid()} python={sys.version.split()[0]} =====\n")
+        for log_dir in (os.getenv("LOG_PATH"), os.path.dirname(os.path.abspath(__file__))):
+            if not log_dir:
+                continue
+            try:
+                with open(os.path.join(log_dir, "crash.log"), "a", encoding="utf-8") as f:
+                    f.write(header + text + "\n")
+                return
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+
+def _install_crash_logger():
+    try:
+        prev_hook = sys.excepthook
+
+        def _hook(exc_type, exc_value, exc_tb):
+            try:
+                _write_crash_log("uncaught exception", exc_type, exc_value, exc_tb)
+            except Exception:
+                pass
+            try:
+                prev_hook(exc_type, exc_value, exc_tb)
+            except Exception:
+                pass
+
+        sys.excepthook = _hook
+
+        prev_thread_hook = threading.excepthook
+
+        def _thread_hook(args):
+            try:
+                name = getattr(getattr(args, "thread", None), "name", "?")
+                _write_crash_log(f"uncaught exception in thread {name}",
+                                 args.exc_type, args.exc_value, args.exc_traceback)
+            except Exception:
+                pass
+            try:
+                prev_thread_hook(args)
+            except Exception:
+                pass
+
+        threading.excepthook = _thread_hook
+    except Exception:
+        pass
+
+
+_install_crash_logger()
+# ---------------------------------------------------------------------------------------------
+
 import asyncio
 import concurrent.futures
 import logging
@@ -376,6 +446,8 @@ from worker.client import (
     worker_available,
     invalidate_worker_health,
     get_worker_battery,
+    wait_for_worker_wake,
+    worker_monitor_loop,
     WORKER_ENABLED,
 )
 from telegram_notification import button_callback, send_notifications, reaction_callback, cleanup_temp_media, send_extra_frame_reply
@@ -419,6 +491,21 @@ GEMINI_MAX_WORKERS = int(os.getenv("GEMINI_MAX_WORKERS", "1"))
 # path) and posted as a threaded reply to the highlight — so an occasionally-interesting frame
 # (e.g. a poorly-tracked person of interest) isn't silently dropped.
 SEND_GATE_EXTRA_FRAMES = os.getenv("SEND_GATE_EXTRA_FRAMES", "true").strip().lower() in ("true", "1", "yes")
+# Near-empty recordings (camera upload broken — typically the router's Wi-Fi misbehaving)
+# get status `empty`: no motion detection, a distinct Telegram line. A real 4K clip is MBs;
+# broken uploads land as <~100 KB; legit 640x360 low-res clips can be small, so keep a
+# margin (check logs before raising). 0 = only 0-byte files count as empty.
+EMPTY_VIDEO_MAX_BYTES = int(os.getenv("EMPTY_VIDEO_MAX_BYTES", "200000"))
+# Before declaring a file empty, wait this long and re-check its size, so a stalled-but-
+# still-uploading file isn't misclassified. 0 = no re-check.
+EMPTY_VIDEO_CONFIRM_SECONDS = float(os.getenv("EMPTY_VIDEO_CONFIRM_SECONDS", "20"))
+# A 0-byte file that never grows is declared empty after this long (it used to wait forever).
+ZERO_SIZE_FILE_TIMEOUT_SECONDS = float(os.getenv("ZERO_SIZE_FILE_TIMEOUT_SECONDS", "300"))
+# An `empty` file starts a NEW Telegram group message (→ a phone notification) when no other
+# empty file was seen within this many seconds (start of a new outage); otherwise it joins
+# the current group silently, so a long outage doesn't ping for every file.
+EMPTY_ALERT_GAP_SECONDS = float(os.getenv("EMPTY_ALERT_GAP_SECONDS", "1800"))
+_last_empty_ts = 0.0
 try:
     # A dedicated executor for CPU-bound motion detection to ensure it runs one at a time.
     motion_executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
@@ -562,7 +649,13 @@ class FileHandler(FileSystemEventHandler):
         update_processing_ledger(file_path, "queued", {"detected_ts": time.time()})
 
         try:
-            await self.wait_for_file_stable(file_path, file_basename)
+            file_size = await self.wait_for_file_stable(file_path, file_basename)
+            if file_size <= EMPTY_VIDEO_MAX_BYTES and EMPTY_VIDEO_CONFIRM_SECONDS > 0:
+                # Re-check once: a stalled upload may still resume.
+                await asyncio.sleep(EMPTY_VIDEO_CONFIRM_SECONDS)
+                if os.path.getsize(file_path) != file_size:
+                    self.logger.info(f"[{file_basename}] Small file is still growing; waiting for it to finish.")
+                    file_size = await self.wait_for_file_stable(file_path, file_basename)
         except FileNotFoundError:
             self.logger.warning(f"[{file_basename}] File disappeared before analysis could start.")
             return
@@ -572,50 +665,76 @@ class FileHandler(FileSystemEventHandler):
 
         fast_processing = False
         queue_depth = None
+        is_empty = file_size <= EMPTY_VIDEO_MAX_BYTES
         try:
             current_loop = asyncio.get_running_loop()
-            battery_for_fast_decision = psutil.sensors_battery()
-            master_on_battery = bool(battery_for_fast_decision is not None and not battery_for_fast_decision.power_plugged)
-            use_worker = WORKER_ENABLED and worker_available()
+            if is_empty:
+                self.logger.warning(
+                    f"[{file_basename}] Near-empty file ({file_size} bytes <= {EMPTY_VIDEO_MAX_BYTES}), "
+                    f"skipping motion detection. Status: empty"
+                )
+                update_processing_ledger(file_path, "started", {"start_ts": time.time(), "empty": True})
+                motion_result = {'status': 'empty', 'clip_path': None, 'file_size': file_size}
+            else:
+                battery_for_fast_decision = psutil.sensors_battery()
+                master_on_battery = bool(battery_for_fast_decision is not None and not battery_for_fast_decision.power_plugged)
+                # Health check is blocking HTTP (up to a few seconds when the worker is down) —
+                # run it off the event loop so Telegram polling isn't stalled.
+                use_worker = WORKER_ENABLED and await current_loop.run_in_executor(None, worker_available)
+                if WORKER_ENABLED and not use_worker:
+                    # A WOL packet was sent recently: give the worker time to boot rather than
+                    # immediately falling back to (slow) local processing. No-op otherwise.
+                    use_worker = await wait_for_worker_wake(file_basename)
 
-            queue_depth, fast_processing = motion_queue_inc_and_decide_fast()
-            fast_forced_worker_offline_battery = False
-            if WORKER_ENABLED and (not use_worker) and master_on_battery and (not fast_processing):
-                fast_processing = True
-                fast_forced_worker_offline_battery = True
+                queue_depth, fast_processing = motion_queue_inc_and_decide_fast()
+                fast_forced_worker_offline_battery = False
+                if WORKER_ENABLED and (not use_worker) and master_on_battery and (not fast_processing):
+                    fast_processing = True
+                    fast_forced_worker_offline_battery = True
 
-            update_processing_ledger(
-                file_path,
-                "started",
-                {
-                    "start_ts": time.time(),
-                    "fast_processing": fast_processing,
-                    "motion_queue_depth": queue_depth,
-                    "fast_forced_worker_offline_battery": fast_forced_worker_offline_battery,
-                },
-            )
+                update_processing_ledger(
+                    file_path,
+                    "started",
+                    {
+                        "start_ts": time.time(),
+                        "fast_processing": fast_processing,
+                        "motion_queue_depth": queue_depth,
+                        "fast_forced_worker_offline_battery": fast_forced_worker_offline_battery,
+                    },
+                )
             
-            # --- Run motion detection: async remote (worker) or sync local (executor) ---
-            self.logger.info(
-                f"[{file_basename}] Queuing motion detection... (motion_queue_depth={queue_depth}, fast_processing={fast_processing})"
-            )
-            if WORKER_ENABLED and not use_worker:
-                self.logger.warning(f"[{file_basename}] Worker unavailable, processing locally.")
-            if use_worker:
-                # Async remote dispatch — no executor needed, multiple can run concurrently
-                try:
-                    motion_queue_dec()  # don't hold the queue slot while waiting on I/O
-                    motion_result = await detect_motion_remote_async(file_path, TEMP_DIR, fast_processing)
-                except Exception as e:
-                    self.logger.warning(f"[{file_basename}] Worker dispatch failed: {e!r}. Falling back to local.")
-                    invalidate_worker_health()
-                    # Re-acquire queue slot for local processing
-                    queue_depth, fast_processing = motion_queue_inc_and_decide_fast()
-                    if master_on_battery and not fast_processing:
-                        fast_processing = True
-                        self.logger.info(
-                            f"[{file_basename}] Enabling fast processing for local fallback: worker offline + master on battery."
-                        )
+                # --- Run motion detection: async remote (worker) or sync local (executor) ---
+                self.logger.info(
+                    f"[{file_basename}] Queuing motion detection... (motion_queue_depth={queue_depth}, fast_processing={fast_processing})"
+                )
+                if WORKER_ENABLED and not use_worker:
+                    self.logger.warning(f"[{file_basename}] Worker unavailable, processing locally.")
+                if use_worker:
+                    # Async remote dispatch — no executor needed, multiple can run concurrently
+                    try:
+                        motion_queue_dec()  # don't hold the queue slot while waiting on I/O
+                        motion_result = await detect_motion_remote_async(file_path, TEMP_DIR, fast_processing)
+                    except Exception as e:
+                        self.logger.warning(f"[{file_basename}] Worker dispatch failed: {e!r}. Falling back to local.")
+                        invalidate_worker_health()
+                        # Re-acquire queue slot for local processing
+                        queue_depth, fast_processing = motion_queue_inc_and_decide_fast()
+                        if master_on_battery and not fast_processing:
+                            fast_processing = True
+                            self.logger.info(
+                                f"[{file_basename}] Enabling fast processing for local fallback: worker offline + master on battery."
+                            )
+                        try:
+                            motion_future = current_loop.run_in_executor(
+                                motion_executor, detect_motion_local, file_path, TEMP_DIR, fast_processing
+                            )
+                        except Exception:
+                            motion_queue_dec()
+                            raise
+                        motion_future.add_done_callback(lambda _f: motion_queue_dec())
+                        motion_result = await motion_future
+                else:
+                    # Local CPU-bound processing in single-worker executor
                     try:
                         motion_future = current_loop.run_in_executor(
                             motion_executor, detect_motion_local, file_path, TEMP_DIR, fast_processing
@@ -625,24 +744,13 @@ class FileHandler(FileSystemEventHandler):
                         raise
                     motion_future.add_done_callback(lambda _f: motion_queue_dec())
                     motion_result = await motion_future
-            else:
-                # Local CPU-bound processing in single-worker executor
-                try:
-                    motion_future = current_loop.run_in_executor(
-                        motion_executor, detect_motion_local, file_path, TEMP_DIR, fast_processing
-                    )
-                except Exception:
-                    motion_queue_dec()
-                    raise
-                motion_future.add_done_callback(lambda _f: motion_queue_dec())
-                motion_result = await motion_future
             self.logger.info(f"[{file_basename}] Motion detection complete. Status: {motion_result.get('status')}")
 
             # 2. Run the analysis stage in a status-specific concurrency lane so instant work
             # (gate_crossing/no_motion) is never queued behind slow local-LLM analysis, and Gemini
             # (significant_motion) runs in parallel with the local LLM (no_person) — see executor note.
             status = motion_result.get('status')
-            if status in ("no_motion", "gate_crossing"):
+            if status in ("no_motion", "gate_crossing", "empty"):
                 analysis_executor, lane = fast_executor, "fast"
             elif status in ("no_person", "no_significant_motion"):
                 analysis_executor, lane = llm_executor, "llm"
@@ -686,8 +794,19 @@ class FileHandler(FileSystemEventHandler):
         if fast_processing:
             video_response += " \u26A1\uFE0F"
 
+        # First empty file of an outage starts a fresh group message so the phone pings;
+        # later ones in the same outage join the group silently.
+        new_group = False
+        if status == "empty":
+            global _last_empty_ts
+            now_ts = time.time()
+            new_group = (now_ts - _last_empty_ts) > EMPTY_ALERT_GAP_SECONDS
+            _last_empty_ts = now_ts
+            if new_group:
+                self.logger.warning(f"[{file_basename}] Empty recording — camera upload problem (check the router).")
+
         try:
-            primary_msg = await send_notifications(self.app, video_response, clip_path, file_path, file_basename, timestamp_text, preserve_media_on_failure=True, allow_plain_fallback=False, photo_frame=photo_frame)
+            primary_msg = await send_notifications(self.app, video_response, clip_path, file_path, file_basename, timestamp_text, preserve_media_on_failure=True, allow_plain_fallback=False, photo_frame=photo_frame, new_group=new_group)
             update_processing_ledger(file_path, "completed", {"telegram_status": "sent"})
             # For clip-bearing videos, surface any leftover low-motion frame as a threaded reply (async).
             if status in ("gate_crossing", "significant_motion"):
@@ -720,15 +839,25 @@ class FileHandler(FileSystemEventHandler):
             wait_seconds (int): The interval between size checks.
             checks (int): The number of consecutive stable checks required.
 
+        Returns:
+            int: The stable file size in bytes (0 if the file stayed empty for
+            ZERO_SIZE_FILE_TIMEOUT_SECONDS).
+
         Raises:
             FileNotFoundError: If the file disappears during the check.
         """
         self.logger.debug("[%s] Checking file stability for: %s", file_basename, file_path)
         last_size = -1
         stable_checks = 0
+        started = time.monotonic()
         while stable_checks < checks:
             try:
                 current_size = os.path.getsize(file_path)
+                if current_size == 0 and time.monotonic() - started >= ZERO_SIZE_FILE_TIMEOUT_SECONDS:
+                    self.logger.warning(
+                        f"[{file_basename}] File still 0 bytes after {ZERO_SIZE_FILE_TIMEOUT_SECONDS:.0f}s; treating as empty."
+                    )
+                    return 0
                 if current_size == last_size and current_size > 0: # Ensure size is not zero
                     stable_checks += 1
                     self.logger.debug("[%s] File size stable (%d bytes), check %d/%d.", file_basename, current_size, stable_checks, checks)
@@ -747,6 +876,7 @@ class FileHandler(FileSystemEventHandler):
                 await asyncio.sleep(wait_seconds) # Wait before the next check
 
         self.logger.info(f"[{file_basename}] File considered stable at {last_size} bytes.")
+        return last_size
 
 
 # --- Restart Recovery Utilities ---
@@ -1508,6 +1638,9 @@ async def main():
     # Schedule periodic Tesla SoC fetching
     if TESLA_SOC_FETCH_ENABLED:
         asyncio.create_task(tesla_soc_scheduler(stop_event), name="TeslaSoCSchedulerTask")
+    # Periodic worker health check → WOL even when no videos arrive (not in `tasks`, so a
+    # failure here can never take the app down). Reference kept so the task isn't GC'd.
+    worker_monitor_task = asyncio.create_task(worker_monitor_loop(stop_event), name="WorkerMonitorTask")
     # Use task names for better debugging if needed
     telegram_task = asyncio.create_task(run_telegram_bot(stop_event), name="TelegramBotTask")
     watcher_task = asyncio.create_task(run_file_watcher(stop_event), name="FileWatcherTask")
