@@ -237,7 +237,9 @@ journalctl -u nas-failover -f
 
 Both master IPs should be static (or DHCP-reserved on the router).
 
-Power use is negligible: one TCP connect to the master's SMB port every `CHECK_INTERVAL` (20 s) on AC. On battery (Wi-Fi is turned off by TLP, so failover is impossible) checks are paused while on the primary route and the loop only polls sysfs every `CHECK_INTERVAL_ON_BATTERY` (120 s); on the fallback route it keeps checking so it can fail back to ethernet. "Both unreachable" is logged once per outage.
+Power use is negligible: one TCP connect to the master's SMB port every `CHECK_INTERVAL` (20 s) on AC, and every `CHECK_INTERVAL_ON_BATTERY` (120 s) on battery. "Both unreachable" is logged once per outage.
+
+**Wi-Fi on battery.** TLP turns Wi-Fi off when the worker unplugs (`DEVICES_TO_DISABLE_ON_BAT="bluetooth wifi"` in `/etc/tlp.conf`), which made failover impossible on battery. `nas-failover` now overrides that only when needed: on battery, if the direct link is down (checked twice, 3 s apart) and Wi-Fi is blocked, it runs `rfkill unblock wifi`, waits up to `WIFI_UP_TIMEOUT` (90 s) for the fallback to answer and fails over as usual. Once the direct link is back and the NAS has failed back to the primary route, it runs `rfkill block wifi` again (polling every `CHECK_INTERVAL` meanwhile, so Wi-Fi isn't on longer than needed). If the fallback never answers (router down too, or the master dead), Wi-Fi goes off again and the next try waits `WIFI_RETRY_BACKOFF` (600 s). It only ever turns off a Wi-Fi it turned on itself (marker `/run/nas-failover.wifi-on`), and never while the NAS uses the Wi-Fi route; on AC it leaves Wi-Fi to TLP. TLP config stays unchanged (TLP only acts on power-source changes and `tlp start`, so it doesn't fight this). `WIFI_ON_BATTERY_FAILOVER=0` in `/etc/default/nas-failover` restores the old behaviour. `nas-failover status` shows the Wi-Fi state. Update by reinstalling the script (`sudo install -m 755 worker/nas_failover.sh /usr/local/sbin/nas-failover && sudo systemctl restart nas-failover`).
 
 ---
 

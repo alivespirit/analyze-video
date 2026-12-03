@@ -16,6 +16,13 @@
 #   nas-failover primary    # force switch back to primary
 #
 # Config: /etc/default/nas-failover (shell vars, see worker/README.md).
+#
+# Wi-Fi on battery: TLP turns Wi-Fi off when the worker unplugs (DEVICES_TO_DISABLE_ON_BAT),
+# which would make failover impossible exactly when it may be needed. So on battery this script
+# turns Wi-Fi back on (rfkill) only while the direct link is down, waits for the fallback to
+# answer, and turns it off again once the direct link is back and the NAS is on the primary
+# route. If the fallback doesn't come up (router down too), Wi-Fi goes off again and the next
+# attempt waits WIFI_RETRY_BACKOFF. On AC nothing changes (TLP turns Wi-Fi on).
 
 set -u
 
@@ -28,19 +35,25 @@ MOUNT_UNIT=${MOUNT_UNIT:-mnt-nas.mount}
 PRIMARY_WHAT=${PRIMARY_WHAT:-}        # e.g. //10.0.0.1/NAS   (must match the unit's What=)
 FALLBACK_WHAT=${FALLBACK_WHAT:-}      # e.g. //192.168.1.10/NAS
 CHECK_INTERVAL=${CHECK_INTERVAL:-20}
-# On battery the worker's Wi-Fi is off (TLP), so failover is impossible: no checks while on
-# the primary route, and a longer sleep between (cheap sysfs) battery polls.
+# On battery (TLP turns Wi-Fi off) the primary link is checked every CHECK_INTERVAL_ON_BATTERY;
+# Wi-Fi is turned on only while it is down (see "Wi-Fi on battery" above).
 CHECK_INTERVAL_ON_BATTERY=${CHECK_INTERVAL_ON_BATTERY:-120}
 POWER_SUPPLY_DIR=${POWER_SUPPLY_DIR:-/sys/class/power_supply}   # overridable for testing only
 FAILBACK_STABLE_CHECKS=${FAILBACK_STABLE_CHECKS:-3}   # primary must be up this many checks in a row
 WORKER_HEALTH_URL=${WORKER_HEALTH_URL:-http://127.0.0.1:8741/health}
 SMB_PORT=${SMB_PORT:-445}
+WIFI_ON_BATTERY_FAILOVER=${WIFI_ON_BATTERY_FAILOVER:-1}  # 0 = never touch Wi-Fi (old behaviour)
+WIFI_UP_TIMEOUT=${WIFI_UP_TIMEOUT:-90}         # s to wait for the fallback after unblocking Wi-Fi
+WIFI_RETRY_BACKOFF=${WIFI_RETRY_BACKOFF:-600}  # s before the next try when the fallback stayed down
+RFKILL_DIR=${RFKILL_DIR:-/sys/class/rfkill}    # overridable for testing only
 
 RUN_DIR=${RUN_DIR:-/run}          # overridable for testing only
 MOUNTS_FILE=${MOUNTS_FILE:-/proc/mounts}
 DROPIN_DIR="${RUN_DIR}/systemd/system/${MOUNT_UNIT}.d"
 DROPIN="${DROPIN_DIR}/50-nas-failover.conf"
 OK_COUNTER="${RUN_DIR}/nas-failover.primary-ok"
+WIFI_MARK="${RUN_DIR}/nas-failover.wifi-on"   # we turned Wi-Fi on while on battery
+WIFI_NEXT_TRY=0
 
 log() { echo "nas-failover: $*"; }
 
@@ -67,6 +80,58 @@ on_ac() {  # true on mains power, or if no Mains supply is reported (e.g. a desk
         read -r o < "$d/online" 2>/dev/null && [ "$o" = 1 ] && return 0
     done
     [ "$found" = 0 ]
+}
+
+wifi_blocked() {  # true if a wlan radio exists and is soft/hard blocked (sysfs read, no rfkill call)
+    local d t sb hb
+    for d in "$RFKILL_DIR"/rfkill*; do
+        read -r t < "$d/type" 2>/dev/null || continue
+        [ "$t" = wlan ] || continue
+        sb=0; hb=0
+        read -r sb < "$d/soft" 2>/dev/null; read -r hb < "$d/hard" 2>/dev/null
+        if [ "$sb" = 1 ] || [ "$hb" = 1 ]; then return 0; fi
+    done
+    return 1
+}
+
+wifi_off_again() {  # undo wifi_on_for_failover (battery only; never while the NAS uses Wi-Fi)
+    [ -f "$WIFI_MARK" ] || return 0
+    [ "$(current_route)" = fallback ] && return 0
+    rfkill block wifi && log "Wi-Fi off again (on battery)"
+    rm -f "$WIFI_MARK"
+}
+
+wifi_on_for_failover() {  # battery + primary down + Wi-Fi off: unblock and wait for the fallback
+    local waited=0
+    [ "$(date +%s)" -lt "$WIFI_NEXT_TRY" ] && return 1
+    log "on battery, primary $PRIMARY_HOST down: turning Wi-Fi on for failover"
+    rfkill unblock wifi || { log "rfkill unblock failed"; return 1; }
+    touch "$WIFI_MARK"
+    while [ "$waited" -lt "$WIFI_UP_TIMEOUT" ]; do
+        sleep 5; waited=$((waited + 5))
+        if reachable "$PRIMARY_HOST"; then log "primary back while Wi-Fi was coming up"; wifi_off_again; return 1; fi
+        if reachable "$FALLBACK_HOST"; then log "fallback $FALLBACK_HOST reachable over Wi-Fi after ${waited}s"; return 0; fi
+    done
+    log "fallback $FALLBACK_HOST not reachable within ${WIFI_UP_TIMEOUT}s; Wi-Fi off, retry in ${WIFI_RETRY_BACKOFF}s"
+    wifi_off_again
+    WIFI_NEXT_TRY=$(( $(date +%s) + WIFI_RETRY_BACKOFF ))
+    return 1
+}
+
+battery_check() {  # one loop iteration on battery
+    if [ "$(current_route)" = fallback ]; then
+        check                                   # may fail back to primary
+        [ "$(current_route)" = primary ] && wifi_off_again
+        return 0
+    fi
+    if reachable "$PRIMARY_HOST"; then wifi_off_again; return 0; fi
+    sleep 3
+    if reachable "$PRIMARY_HOST"; then wifi_off_again; return 0; fi
+    [ "$WIFI_ON_BATTERY_FAILOVER" = 1 ] || return 0
+    if wifi_blocked; then
+        wifi_on_for_failover || return 0
+    fi
+    check                                       # Wi-Fi is on: normal failover
 }
 
 BOTH_DOWN_LOGGED=0
@@ -141,12 +206,13 @@ case "${1:-check}" in
         log "started: $MOUNT_POINT ($MOUNT_UNIT) primary=$PRIMARY_WHAT fallback=$FALLBACK_WHAT route=$(current_route)"
         while true; do
             if on_ac; then
+                rm -f "$WIFI_MARK"; WIFI_NEXT_TRY=0   # TLP owns Wi-Fi on AC
                 check
                 sleep "$CHECK_INTERVAL"
             else
-                # Wi-Fi is off on battery: only a fallback->primary failback can still happen.
-                [ "$(current_route)" = fallback ] && check
-                sleep "$CHECK_INTERVAL_ON_BATTERY"
+                battery_check
+                # Poll faster while Wi-Fi is on for failover, so it goes off again sooner.
+                if [ -f "$WIFI_MARK" ]; then sleep "$CHECK_INTERVAL"; else sleep "$CHECK_INTERVAL_ON_BATTERY"; fi
             fi
         done ;;
     check)    check ;;
@@ -154,7 +220,9 @@ case "${1:-check}" in
     primary)  switch_to primary ;;
     status)
         echo "route:     $(current_route)"
-        on_ac && echo "power:     AC" || echo "power:     battery (checks paused on primary route)"
+        on_ac && echo "power:     AC" || echo "power:     battery (Wi-Fi on only while the direct link is down)"
+        wifi_blocked && echo "wifi:      off" || echo "wifi:      on"
+        [ -f "$WIFI_MARK" ] && echo "wifi-mark: turned on by nas-failover (battery failover)"
         echo "mounted:   $(mounted_source)"
         reachable "$PRIMARY_HOST"  && echo "primary:   $PRIMARY_HOST up"  || echo "primary:   $PRIMARY_HOST DOWN"
         reachable "$FALLBACK_HOST" && echo "fallback:  $FALLBACK_HOST up" || echo "fallback:  $FALLBACK_HOST DOWN" ;;
