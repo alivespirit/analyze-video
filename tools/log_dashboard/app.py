@@ -685,8 +685,16 @@ def build_away_intervals(entries: List[Dict]) -> List[Dict[str, Optional[str]]]:
     If a video has multiple consecutive 'Reaction detected' messages of the same type (e.g., multiple
     'object went away' without a 'Reaction removed' in between), only the latest of that run is considered
     for pairing. This prevents creating stacked open intervals from duplicate messages. Returns dicts with keys:
-    start, end, dur (duration string like '1h14m'). Missing start/end produce 'dur' as None and
-    indicate open intervals only when a counterpart does not exist earlier/later in the day's events.
+    start, end, dur (duration string like '1h14m'), start_video, end_video. Missing start/end produce
+    'dur' as None and indicate open intervals only when a counterpart does not exist earlier/later in
+    the day's events. A new 'away' while one is still open means the 'back' in between wasn't
+    caught: the previous interval is closed with end=None, missed_end=True and end_before=<HH:MM of
+    the next away> (the latest possible return time). Symmetrically, a 'back' with nothing open after
+    an earlier 'back' that day means the 'away' in between wasn't caught: start=None,
+    missed_start=True, start_after=<HH:MM of that earlier back>. A 'back' with no earlier event that
+    day is a carry-over from the previous day (start=None, no missed_start).
+    Reactions cancelled later ('Reaction removed.' / 'AUTO Reaction removed.' = false positive) are
+    dropped before pairing, so a declined false-positive 'away' doesn't mark the open one as missed.
     """
     # Collect events with derived HH:MM and sortable minute index.
     # Include log sequence index so "Reaction removed" only cancels strictly older
@@ -769,17 +777,25 @@ def build_away_intervals(entries: List[Dict]) -> List[Dict[str, Optional[str]]]:
     # Use condensed events for pairing
     filtered = sorted(condensed, key=lambda t: (t[0], t[1]))
     
-    # Original global pairing
+    # Global pairing. At most one interval is open at a time: a second 'away' closes the previous
+    # one as "missed end" (the return wasn't recorded) instead of stacking it.
     intervals: List[Dict[str, Optional[str]]] = []
-    open_starts: List[str] = []  # stack of open 'away' HH:MM values (LIFO)
-    for _minutes, _ts, typ, hhmm, _vid in filtered:
+    open_starts: List[Tuple[str, str]] = []  # open 'away' (HH:MM, video)
+    last_back: Optional[str] = None  # HH:MM of the latest 'back' (bounds a missed 'away')
+    for _minutes, _ts, typ, hhmm, vid in filtered:
         if typ == "away":
-            # Push a new open interval start
-            open_starts.append(hhmm)
+            while open_starts:
+                start_hhmm, start_vid = open_starts.pop()
+                intervals.append({
+                    "start": start_hhmm, "end": None, "dur": None,
+                    "missed_end": True, "end_before": hhmm,
+                    "start_video": start_vid, "end_video": None,
+                })
+            open_starts.append((hhmm, vid))
         elif typ == "back":
             if open_starts:
-                # Close the most recent open interval
-                start_hhmm = open_starts.pop()
+                # Close the open interval
+                start_hhmm, start_vid = open_starts.pop()
                 try:
                     sh, sm = [int(x) for x in start_hhmm.split(":", 1)]
                     eh, em = [int(x) for x in hhmm.split(":", 1)]
@@ -790,23 +806,40 @@ def build_away_intervals(entries: List[Dict]) -> List[Dict[str, Optional[str]]]:
                         dh = total // 60
                         dm = total % 60
                         dur = (f"{dh}h" if dh else "") + (f"{dm}m" if dm or not dh else "")
-                        intervals.append({"start": start_hhmm, "end": hhmm, "dur": dur})
+                        intervals.append({
+                            "start": start_hhmm, "end": hhmm, "dur": dur,
+                            "start_video": start_vid, "end_video": vid,
+                        })
                     else:
                         # Invalid or zero-length closure; keep the start for a later valid 'back'
-                        open_starts.append(start_hhmm)
+                        open_starts.append((start_hhmm, start_vid))
                 except Exception:
                     # Parsing failed; keep the start for a later valid 'back'
-                    open_starts.append(start_hhmm)
+                    open_starts.append((start_hhmm, start_vid))
+            elif last_back is not None:
+                # Back after back: the away in between wasn't recorded.
+                intervals.append({
+                    "start": None, "end": hhmm, "dur": None,
+                    "missed_start": True, "start_after": last_back,
+                    "start_video": None, "end_video": vid,
+                })
             else:
-                # Back without prior away in this day → open-start interval
-                intervals.append({"start": None, "end": hhmm, "dur": None})
+                # Back without prior away in this day → carried over from the previous day
+                intervals.append({
+                    "start": None, "end": hhmm, "dur": None,
+                    "start_video": None, "end_video": vid,
+                })
+            last_back = hhmm
         else:
             # 'remove' already filtered out; no-op for safety
             pass
 
-    # Emit any remaining open intervals as open-ended
-    for s in open_starts:
-        intervals.append({"start": s, "end": None, "dur": None})
+    # Emit any remaining open interval as open-ended
+    for s, s_vid in open_starts:
+        intervals.append({
+            "start": s, "end": None, "dur": None,
+            "start_video": s_vid, "end_video": None,
+        })
 
     # Sort intervals chronologically by earliest known time (prefer start, else end)
     def _minutes(hhmm: Optional[str]) -> Optional[int]:
@@ -820,6 +853,8 @@ def build_away_intervals(entries: List[Dict]) -> List[Dict[str, Optional[str]]]:
 
     def _sort_key(iv: Dict[str, Optional[str]]) -> int:
         s = _minutes(iv.get("start"))
+        if s is None:
+            s = _minutes(iv.get("start_after"))
         if s is not None:
             return s
         e = _minutes(iv.get("end"))
@@ -2023,7 +2058,7 @@ def _fill_ongoing_dur(intervals: List[Dict], day_iso: str) -> List[Dict]:
     now_minute = now.hour * 60 + now.minute
     out: List[Dict] = []
     for it in intervals:
-        if it.get("start") and not it.get("end") and not it.get("dur"):
+        if it.get("start") and not it.get("end") and not it.get("dur") and not it.get("missed_end"):
             try:
                 sh, sm = [int(x) for x in it["start"].split(":", 1)]
                 start_minute = sh * 60 + sm
@@ -2040,10 +2075,27 @@ def _fill_ongoing_dur(intervals: List[Dict], day_iso: str) -> List[Dict]:
     return out
 
 
+def _attach_interval_crops(intervals: List[Dict]) -> List[Dict]:
+    """Add start_crop/end_crop (first ReID crop URL of the away/back video, or None) to each
+    interval. Done at response time so the URLs reflect the current TEMP_DIR media."""
+    reid_by_stem = _get_temp_media_index().get("reid_by_stem", {}) or {}
+
+    def _crop(video: Optional[str]) -> Optional[str]:
+        if not video:
+            return None
+        crops = reid_by_stem.get(os.path.splitext(video)[0], [])
+        return f"/api/image/{crops[0]}" if crops else None
+
+    return [
+        {**it, "start_crop": _crop(it.get("start_video")), "end_crop": _crop(it.get("end_video"))}
+        for it in intervals
+    ]
+
+
 @app.get("/api/today/stats")
 def api_today_stats(day: Optional[str] = Query(default=None)):
     day, entries, metrics = _get_day_parsed(day)
-    away_intervals = _fill_ongoing_dur(build_away_intervals(entries), day)
+    away_intervals = _attach_interval_crops(_fill_ongoing_dur(build_away_intervals(entries), day))
 
     fst = metrics.get("first_seen_ts_per_video", {})
     ptpv = metrics.get("processing_time_per_video", {})
