@@ -1682,6 +1682,16 @@ def _camera_status(with_last_recording: bool = False) -> Optional[Dict]:
     return status
 
 
+def _power_status() -> Optional[Dict]:
+    """Mains power + master/worker power history from the master's power monitor (same process;
+    falls back to its state file). None when disabled or the master has no battery sensor."""
+    try:
+        import power_monitor
+        return power_monitor.get_status()
+    except Exception:
+        return None
+
+
 def _telegram_outbox_pending() -> Optional[int]:
     """Number of Telegram messages waiting in the persistent outbox (None if unreadable)."""
     path = os.path.join(TEMP_DIR, "telegram_outbox.json")
@@ -2479,7 +2489,7 @@ def api_monitoring():
             pass
 
     return {"master": master, "worker": worker, "tesla": tesla, "camera": _camera_status(True),
-            "ledger_recent": ledger_recent}
+            "power": _power_status(), "ledger_recent": ledger_recent}
 
 
 @app.get("/api/camera")

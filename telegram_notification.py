@@ -1100,7 +1100,15 @@ async def send_extra_frame_reply(app, frame_path, caption, reply_to_message_id, 
     logger.info(f"[{file_basename}] Sent extra event-frame reply.")
 
 
-async def send_notifications(app, video_response, clip_path, file_path, file_basename, timestamp_text, preserve_media_on_failure: bool = False, allow_plain_fallback: bool = True, photo_frame: str | None = None, new_group: bool = False):
+def _group_markup(videos, label):
+    """One row of buttons for a grouped message, skipping videos without one (`empty`
+    recordings). None when no video has a button (Telegram rejects an empty keyboard)."""
+    row = [InlineKeyboardButton(label(v), callback_data=v['callback'])
+           for v in videos if v.get('button', True)]
+    return InlineKeyboardMarkup([row]) if row else None
+
+
+async def send_notifications(app, video_response, clip_path, file_path, file_basename, timestamp_text, preserve_media_on_failure: bool = False, allow_plain_fallback: bool = True, photo_frame: str | None = None, new_group: bool = False, show_button: bool = True):
     """
     Sends Telegram notifications based on analysis results, including:
     - Animation or message with button for significant motion.
@@ -1123,6 +1131,8 @@ async def send_notifications(app, video_response, clip_path, file_path, file_bas
         new_group (bool): For grouped (text) messages, start a new group message instead of editing
             the current one — a new message notifies the phone, an edit doesn't. Used to alert on
             the first `empty` recording of an outage.
+        show_button (bool): For grouped (text) messages, add a button for this video. False for
+            `empty` recordings — the file is corrupt, there's nothing to watch.
     """
     global no_motion_group_message_id, no_motion_grouped_videos
 
@@ -1314,7 +1324,8 @@ async def send_notifications(app, video_response, clip_path, file_path, file_bas
                     logger.warning(f"[{file_basename}] Failed to persist frame photo mapping: {map_e}")
 
         else: # --- This block now handles ALL non-significant videos without a photo frame ---
-            video_info = {'text': video_response, 'callback': callback_file, 'timestamp': timestamp_text}
+            video_info = {'text': video_response, 'callback': callback_file, 'timestamp': timestamp_text,
+                          'button': show_button}
 
             if new_group and no_motion_group_message_id:
                 logger.info(f"[{file_basename}] Starting a new message group (alert).")
@@ -1332,9 +1343,8 @@ async def send_notifications(app, video_response, clip_path, file_path, file_bas
                 # Build the updated message
                 full_text = "\n".join([v['text'] for v in no_motion_grouped_videos])
 
-                # --- Create a single row of buttons ---
-                button_row = [InlineKeyboardButton(v['timestamp'], callback_data=v['callback']) for v in no_motion_grouped_videos]
-                reply_markup = InlineKeyboardMarkup([button_row]) # Note the double brackets [[...]]
+                # --- Create a single row of buttons (none for empty recordings) ---
+                reply_markup = _group_markup(no_motion_grouped_videos, lambda v: v['timestamp'])
 
                 try:
                     await app.bot.edit_message_text(
@@ -1392,9 +1402,8 @@ async def send_notifications(app, video_response, clip_path, file_path, file_bas
                 logger.info(f"[{file_basename}] Starting a new insignificant message group.")
                 no_motion_grouped_videos = [video_info]
 
-                # Create the first button for the new message
-                button_row = [InlineKeyboardButton("Глянути", callback_data=v['callback']) for v in no_motion_grouped_videos]
-                reply_markup = InlineKeyboardMarkup([button_row])
+                # Create the first button for the new message (none for an empty recording)
+                reply_markup = _group_markup(no_motion_grouped_videos, lambda v: "Глянути")
 
                 try:
                     sent_message = await app.bot.send_message(

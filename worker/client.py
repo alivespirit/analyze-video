@@ -76,6 +76,9 @@ _last_worker_battery = None  # last-seen worker battery percent
 _active_worker_url = WORKER_URL  # route that last answered /health
 _last_nas_route = None  # worker-reported NAS route ("primary"/"fallback"), None until first seen
 _route_change_callback = None  # fn(kind) with kind "link"/"nas"; set by main for Telegram alerts
+# Last answer to /health, for the power monitor: "online" / "on_battery" / "offline" + wall time.
+_worker_power_state = None
+_worker_power_ts = 0.0
 
 # --- Lazy-loaded local detect_motion ---
 _detect_motion_fn = None
@@ -108,6 +111,18 @@ def get_worker_url():
 def get_nas_route():
     """Last worker-reported NAS route ("primary"/"fallback"), or None if not seen yet."""
     return _last_nas_route
+
+
+def get_worker_power_state():
+    """(state, wall_ts) of the last /health check: state is "online", "on_battery" (answers but
+    unplugged), "offline" (no route answered) or None if never checked."""
+    return _worker_power_state, _worker_power_ts
+
+
+def _set_worker_power_state(state):
+    global _worker_power_state, _worker_power_ts
+    _worker_power_state = state
+    _worker_power_ts = time.time()
 
 
 def set_route_change_callback(fn):
@@ -197,6 +212,7 @@ def _check_worker_health(log_failures: bool = True) -> bool:
             except Exception as e:
                 errors.append(e if len(_candidate_urls()) == 1 else f"{url}: {e!r}")
                 continue
+            _set_worker_power_state("on_battery" if data.get("battery_plugged") is False else "online")
             if url != _active_worker_url:
                 logger.warning("Worker route switched: %s -> %s", _active_worker_url, url)
                 _active_worker_url = url
@@ -220,6 +236,7 @@ def _check_worker_health(log_failures: bool = True) -> bool:
         else:
             log_fail("Worker health check failed: %r", err)
             _last_worker_battery = None
+            _set_worker_power_state("offline")
             try_wol_if_needed()
             return False
     return False

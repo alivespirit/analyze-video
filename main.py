@@ -459,6 +459,7 @@ from telegram_notification import button_callback, send_notifications, reaction_
 from path_utils import parse_datetime_from_path
 import re
 from camera_monitor import camera_monitor_loop
+from power_monitor import power_monitor_loop
 
 # Initialize the Application
 try:
@@ -859,7 +860,7 @@ class FileHandler(FileSystemEventHandler):
                     video_response += f"\n{USERNAME}"
 
         try:
-            primary_msg = await send_notifications(self.app, video_response, clip_path, file_path, file_basename, timestamp_text, preserve_media_on_failure=True, allow_plain_fallback=False, photo_frame=photo_frame, new_group=new_group)
+            primary_msg = await send_notifications(self.app, video_response, clip_path, file_path, file_basename, timestamp_text, preserve_media_on_failure=True, allow_plain_fallback=False, photo_frame=photo_frame, new_group=new_group, show_button=(status != "empty"))
             update_processing_ledger(file_path, "completed", {"telegram_status": "sent"})
             # For clip-bearing videos, surface any leftover low-motion frame as a threaded reply (async).
             if status in ("gate_crossing", "significant_motion"):
@@ -876,7 +877,8 @@ class FileHandler(FileSystemEventHandler):
                 file_basename,
                 timestamp_text,
                 delays=(300, 600, 900),
-                photo_frame=photo_frame
+                photo_frame=photo_frame,
+                show_button=(status != "empty"),
             )
             # Do not raise; allow pipeline to finish without blocking future videos
 
@@ -1339,7 +1341,7 @@ def _outbox_save(entries: list) -> None:
     os.replace(tmp, TELEGRAM_OUTBOX_PATH)
 
 
-def outbox_add(file_path, file_basename, video_response, clip_path, photo_frame, timestamp_text):
+def outbox_add(file_path, file_basename, video_response, clip_path, photo_frame, timestamp_text, show_button=True):
     """Persist an undelivered message (state=retrying, owned by this process). Never raises."""
     try:
         with TELEGRAM_OUTBOX_LOCK:
@@ -1347,7 +1349,7 @@ def outbox_add(file_path, file_basename, video_response, clip_path, photo_frame,
             entries.append({
                 "file_path": file_path, "file_basename": file_basename,
                 "video_response": video_response, "clip_path": clip_path,
-                "photo_frame": photo_frame, "timestamp_text": timestamp_text,
+                "photo_frame": photo_frame, "timestamp_text": timestamp_text, "show_button": show_button,
                 "queued_ts": time.time(), "state": "retrying", "pid": os.getpid(),
             })
             _outbox_save(entries)
@@ -1423,7 +1425,7 @@ async def flush_telegram_outbox(app) -> None:
             await send_notifications(
                 app, (e.get("video_response") or "") + " ⏳", e.get("clip_path"), file_path, basename,
                 e.get("timestamp_text") or "", preserve_media_on_failure=True, allow_plain_fallback=True,
-                photo_frame=e.get("photo_frame"),
+                photo_frame=e.get("photo_frame"), show_button=e.get("show_button", True),
             )
         except Exception as ex:
             wait = _retry_after_seconds(ex)
@@ -1523,6 +1525,11 @@ def _schedule_route_alert(kind: str) -> None:
 
 async def _send_camera_alert(text: str) -> None:
     """Camera monitor alerts (camera_monitor.py), plain text with the USERNAME mention."""
+    await _send_route_alert(f"{text} {USERNAME}" if USERNAME else text)
+
+
+async def _send_power_alert(text: str) -> None:
+    """Power monitor alerts (power_monitor.py), plain text with the USERNAME mention."""
     await _send_route_alert(f"{text} {USERNAME}" if USERNAME else text)
 
 
@@ -1663,15 +1670,16 @@ def schedule_notification_retries(app,
                                   file_basename: str,
                                   timestamp_text: str,
                                   delays: tuple[int, ...] = (300, 600, 900),
-                                  photo_frame: str | None = None):
+                                  photo_frame: str | None = None,
+                                  show_button: bool = True):
     # Persist first, so the message survives a restart or the retries below running out.
-    outbox_add(file_path, file_basename, video_response, clip_path, photo_frame, timestamp_text)
+    outbox_add(file_path, file_basename, video_response, clip_path, photo_frame, timestamp_text, show_button)
 
     async def retry_sender():
         for delay in delays:
             try:
                 await asyncio.sleep(delay)
-                await send_notifications(app, video_response, clip_path, file_path, file_basename, timestamp_text, preserve_media_on_failure=True, allow_plain_fallback=False, photo_frame=photo_frame)
+                await send_notifications(app, video_response, clip_path, file_path, file_basename, timestamp_text, preserve_media_on_failure=True, allow_plain_fallback=False, photo_frame=photo_frame, show_button=show_button)
                 logger.info(f"[{file_basename}] Telegram retry succeeded after {delay} seconds.")
                 update_processing_ledger(file_path, "completed", {"telegram_status": "sent_retry", "retry_delay": delay, "end_ts": time.time()})
                 outbox_remove(file_path)
@@ -1683,7 +1691,7 @@ def schedule_notification_retries(app,
         logger.warning(f"[{file_basename}] Telegram retries exhausted; attempting plain message.")
         try:
             # Final attempt: allow plain fallback
-            await send_notifications(app, video_response, clip_path, file_path, file_basename, timestamp_text, preserve_media_on_failure=True, allow_plain_fallback=True, photo_frame=photo_frame)
+            await send_notifications(app, video_response, clip_path, file_path, file_basename, timestamp_text, preserve_media_on_failure=True, allow_plain_fallback=True, photo_frame=photo_frame, show_button=show_button)
             update_processing_ledger(file_path, "completed", {"telegram_status": "sent_plain_after_retries", "end_ts": time.time()})
             outbox_remove(file_path)
         except Exception as e_final:
@@ -2072,6 +2080,9 @@ async def main():
     # Camera LAN reachability probe + Telegram alerts (CAMERA_HOST; also not in `tasks`).
     camera_monitor_task = asyncio.create_task(camera_monitor_loop(stop_event, _send_camera_alert),
                                               name="CameraMonitorTask")
+    # Mains power (master on battery = blackout) + master/worker power history (also not in `tasks`).
+    power_monitor_task = asyncio.create_task(power_monitor_loop(stop_event, _send_power_alert),
+                                             name="PowerMonitorTask")
     # Use task names for better debugging if needed
     telegram_task = asyncio.create_task(run_telegram_bot(stop_event), name="TelegramBotTask")
     watcher_task = asyncio.create_task(run_file_watcher(stop_event), name="FileWatcherTask")
