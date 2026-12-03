@@ -21,8 +21,8 @@ History for the dashboard strips: per node ("master", "worker") a list of non-on
 The heartbeat (``last_seen_ts``) is persisted every cycle on battery and every
 POWER_HEARTBEAT_SECONDS on AC, so a power loss is dated to within one interval.
 
-Config (env): POWER_MONITOR_ENABLED (true), POWER_CHECK_INTERVAL (30), POWER_OUTAGE_CONFIRM_SECONDS
-(60), POWER_HEARTBEAT_SECONDS (300, on AC), POWER_WORKER_STALE_SECONDS (300, older worker samples
+Config (env): POWER_MONITOR_ENABLED (true), POWER_CHECK_INTERVAL (60), POWER_OUTAGE_CONFIRM_SECONDS
+(120), POWER_HEARTBEAT_SECONDS (300, on AC), POWER_WORKER_STALE_SECONDS (300, older worker samples
 are ignored), POWER_STATE_FILE (default temp/power_status.json).
 """
 
@@ -41,8 +41,8 @@ logger = logging.getLogger(__name__)
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 POWER_MONITOR_ENABLED = os.getenv("POWER_MONITOR_ENABLED", "true").strip().lower() in ("true", "1", "yes")
-POWER_CHECK_INTERVAL = float(os.getenv("POWER_CHECK_INTERVAL", "30"))
-POWER_OUTAGE_CONFIRM_SECONDS = float(os.getenv("POWER_OUTAGE_CONFIRM_SECONDS", "60"))
+POWER_CHECK_INTERVAL = float(os.getenv("POWER_CHECK_INTERVAL", "60"))
+POWER_OUTAGE_CONFIRM_SECONDS = float(os.getenv("POWER_OUTAGE_CONFIRM_SECONDS", "120"))
 POWER_HEARTBEAT_SECONDS = float(os.getenv("POWER_HEARTBEAT_SECONDS", "300"))
 POWER_WORKER_STALE_SECONDS = float(os.getenv("POWER_WORKER_STALE_SECONDS", "300"))
 POWER_STATE_FILE = os.getenv("POWER_STATE_FILE", "") or os.path.join(_SCRIPT_DIR, "temp", "power_status.json")
