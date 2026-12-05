@@ -451,6 +451,8 @@ from worker.client import (
     get_worker_url,
     get_nas_route,
     set_route_change_callback,
+    set_gpu_change_callback,
+    get_worker_unavailable_reason,
     WORKER_ENABLED,
     WORKER_URL,
     WORKER_URL_FALLBACK,
@@ -459,7 +461,7 @@ from telegram_notification import button_callback, send_notifications, reaction_
 from path_utils import parse_datetime_from_path
 import re
 from camera_monitor import camera_monitor_loop
-from power_monitor import power_monitor_loop
+from power_monitor import power_monitor_loop, _fmt_duration_uk
 
 # Initialize the Application
 try:
@@ -758,7 +760,10 @@ class FileHandler(FileSystemEventHandler):
                     f"[{file_basename}] Queuing motion detection... (motion_queue_depth={queue_depth}, fast_processing={fast_processing})"
                 )
                 if WORKER_ENABLED and not use_worker:
-                    self.logger.warning(f"[{file_basename}] Worker unavailable, processing locally.")
+                    reason = get_worker_unavailable_reason()
+                    self.logger.warning(
+                        f"[{file_basename}] Worker unavailable{f' ({reason})' if reason else ''}, processing locally."
+                    )
                 if use_worker:
                     # Async remote dispatch — no executor needed, multiple can run concurrently
                     try:
@@ -1544,6 +1549,76 @@ def on_worker_route_change(kind: str) -> None:
         pass
 
 
+# --- Worker GPU alerts (worker/gpu_health.py: CUDA probe + self-healing reboot) -----------------
+# worker.client calls on_worker_gpu_change(prev, cur, info) from the health-check thread when the
+# worker's gpu_status (ok/error/rebooting) or its reboot-blocked reason changes. Not debounced:
+# the worker already confirms a failure with two probes. An unconfirmed "error" (no reboot yet,
+# nothing blocking it) is not announced — the worker reboots or reports why not within ~30 s.
+_gpu_announced = "ok"  # last state told to the user
+_gpu_bad_since = None  # wall time the GPU was first seen broken (survives the worker's reboot)
+_GPU_BLOCKED_UK = {
+    "disabled": "Автоперезавантаження вимкнене",
+    "daily_limit": "Ліміт автоперезавантажень на добу вичерпано",
+    "command_failed": "Не вдалося перезавантажити воркер",
+}
+
+
+def _gpu_alert_text(prev, cur, info):
+    err = info.get("gpu_error") or "невідома помилка"
+    if cur == "rebooting":
+        return f"\U0001F504 Воркер: GPU не працює ({err}). Перезавантажую воркер, а поки обробляю відео сам."
+    if cur == "error":
+        blocked = info.get("gpu_reboot_blocked")
+        if not blocked:
+            return None  # unconfirmed: the worker reboots, or reports why not, within ~30 s
+        lead = "GPU не працює і після перезавантаження" if blocked == "cooldown" else "GPU не працює"
+        text = f"\u26A0\uFE0F Воркер: {lead} ({err}). Обробляю відео сам."
+        last = info.get("gpu_last_reboot_ts")
+        if blocked == "cooldown" and last:
+            text += f" Воркер уже перезавантажувався о {datetime.fromtimestamp(last).strftime('%H:%M')}"
+        elif blocked in _GPU_BLOCKED_UK:
+            text += f" {_GPU_BLOCKED_UK[blocked]}"
+        else:
+            return text
+        return text + " — треба глянути вручну."
+    if cur == "ok":
+        dur = _fmt_duration_uk(time.time() - _gpu_bad_since) if _gpu_bad_since else None
+        tail = " після перезавантаження" if prev == "rebooting" else ""
+        return f"\u2705 Воркер: GPU знову працює{tail}" + (f" (не працювала {dur})." if dur else ".")
+    return None
+
+
+async def _gpu_alert(prev, cur, info) -> None:
+    global _gpu_announced, _gpu_bad_since
+    try:
+        if cur in ("error", "rebooting") and _gpu_bad_since is None:
+            _gpu_bad_since = min(time.time(), info.get("gpu_fail_since_ts") or time.time())
+        if cur == "ok" and _gpu_announced == "ok":
+            _gpu_bad_since = None  # a blip that was never announced
+            return
+        text = _gpu_alert_text(prev, cur, info)
+        if not text:
+            return
+        await _send_route_alert(f"{text} {USERNAME}" if USERNAME else text)
+        _gpu_announced = cur
+        if cur == "ok":
+            _gpu_bad_since = None
+        logger.info(f"Sent worker GPU alert: {prev} -> {cur}.")
+    except Exception as e:
+        logger.warning(f"Worker GPU alert ({prev} -> {cur}) failed: {e!r}")
+
+
+def on_worker_gpu_change(prev, cur, info) -> None:
+    """Called by worker.client from any thread; hands off to the event loop. Never raises."""
+    loop = _route_alert_loop
+    if loop is None or loop.is_closed():
+        return
+    try:
+        loop.call_soon_threadsafe(lambda: asyncio.create_task(_gpu_alert(prev, cur, info), name="GpuAlert"))
+    except Exception:
+        pass
+
+
 # --- Auto router reboot on empty recordings (see ROUTER_REBOOT_* config) ----------------------
 def _router_state_path() -> str:
     return ROUTER_REBOOT_STATE_FILE or os.path.join(TEMP_DIR, "router_reboot.json")
@@ -2075,6 +2150,7 @@ async def main():
     global _route_alert_loop
     _route_alert_loop = asyncio.get_running_loop()
     set_route_change_callback(on_worker_route_change)
+    set_gpu_change_callback(on_worker_gpu_change)
     # Delivers Telegram messages queued during long outages (also not in `tasks`).
     outbox_task = asyncio.create_task(telegram_outbox_flusher(stop_event), name="TelegramOutboxTask")
     # Camera LAN reachability probe + Telegram alerts (CAMERA_HOST; also not in `tasks`).

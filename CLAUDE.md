@@ -59,6 +59,7 @@ There is no automated test suite. Validation is done via `tools/validate_log_rep
 | `camera_monitor.py` | Camera LAN reachability (stdlib only): TCP+TLS probe every 60 s, router cross-check, offline/back Telegram alerts, `get_status()` for the dashboard; CLI `--check` |
 | `worker/client.py` | Master-side worker dispatch: async HTTP, health check with caching over primary/fallback routes (`WORKER_URL` / `WORKER_URL_FALLBACK`), background health monitor, wait-for-wake after WOL, local fallback (lazy YOLO load), log replay with `[W]` tagging, Wake-on-LAN |
 | `worker/server.py` | FastAPI worker server: path translation (Windows↔Linux), video copy, detect_motion, result copy back to CIFS, gallery cache pre-warming (skipped on battery) |
+| `worker/gpu_health.py` | Worker CUDA health: subprocess `cuInit` probe, 503 gate on `/detect-motion` while broken, self-healing reboot with cooldown/daily cap (see **Worker GPU Self-Heal**) |
 | `worker/nas_failover.sh` | Worker-side bash service: switches the `mnt-nas.mount` CIFS source to the master's Wi-Fi IP when the direct link is down (runtime drop-in under `/run`), fails back when stable; on battery turns Wi-Fi on (rfkill) only while the direct link is down |
 | `tools/log_dashboard/app.py` | FastAPI dashboard: HTML log viewer + JSON API for Android app (per-video summaries, stats, monitoring, events, image/clip serving, ReID gallery management) |
 
@@ -126,7 +127,7 @@ Motion detection can be offloaded to a worker machine over HTTP (`worker/server.
 
 Key worker env vars: `WORKER_ENABLED`, `WORKER_URL`, `WORKER_URL_FALLBACK`, `WORKER_TIMEOUT`, `WORKER_MIN_BATTERY`.
 
-The worker `/health` endpoint reports: status, active/max tasks, battery percent, load averages (1m/5m/15m), memory usage, and CPU temperature (Package id 0 from coretemp).
+The worker `/health` endpoint reports: status, active/max tasks, battery percent, load averages (1m/5m/15m), memory usage, CPU temperature (Package id 0 from coretemp), NAS route, and GPU (CUDA) health (`gpu_*`, see **Worker GPU Self-Heal**).
 
 ### Wake-on-LAN
 
@@ -145,6 +146,14 @@ A background `worker_monitor_loop` (started in `main.py`, not part of the critic
 **Wi-Fi on battery.** TLP blocks the worker's Wi-Fi on battery (`DEVICES_TO_DISABLE_ON_BAT="bluetooth wifi"`), which would make failover impossible there. `nas_failover.sh` overrides it only when needed: on battery, direct link down (2 checks) and Wi-Fi blocked → `rfkill unblock wifi`, wait up to `WIFI_UP_TIMEOUT` (90 s) for the fallback, fail over; once failed back to primary → `rfkill block wifi` again. Fallback never answers → Wi-Fi off, retry after `WIFI_RETRY_BACKOFF` (600 s). It only blocks a Wi-Fi it unblocked itself (`/run/nas-failover.wifi-on`), never while the NAS is on the fallback route, and leaves Wi-Fi to TLP on AC. TLP config is unchanged (TLP only acts on power-source changes / `tlp start`). `WIFI_ON_BATTERY_FAILOVER=0` = old behaviour.
 
 **Route alerts.** `_check_worker_health` also tracks the worker-reported `nas_route` (`get_nas_route()`) and calls an optional callback (`set_route_change_callback`, fully guarded) on a link or NAS route change. `main.py` registers `on_worker_route_change`, which hops onto the event loop (`call_soon_threadsafe`) and, after `WORKER_ROUTE_ALERT_DELAY_SECONDS` (default `120`), sends a plain-text Ukrainian Telegram alert with the `USERNAME` mention **only if** the current route differs from the last one announced — short flaps stay silent, the final state is always reported (failover ⚠️ / recovery ✅). A failed send is logged and retried on the next change.
+
+### Worker GPU Self-Heal (CUDA error 804)
+
+Root cause seen in production: unattended-upgrades updates the NVIDIA driver at night (~every 2 months: 2026-05-22, 07-25, 10-10, 12-05). needrestart restarts `worker.service`, and the new userspace libcuda vs the still-loaded old kernel module fails every CUDA init with error 804. TensorRT then **segfaults** the worker on the first video with significant motion (videos without tracking still pass), while `/health` kept saying `ok`. Only a reboot fixes it.
+
+`worker/gpu_health.py` probes CUDA in a **subprocess** (ctypes `cuInit` + `cuDeviceGetCount`, ~0.2 s). It runs at startup, every `WORKER_GPU_CHECK_INTERVAL` (300 s; skipped on battery while healthy) and on demand in `/detect-motion` when the last result is stale. A broken driver can crash/poison the caller, and a fresh process sees the current libcuda. While broken: `/detect-motion` → 503 `gpu_unavailable` (the master doesn't retry a 503 → local at once), `/health` keeps `status: ok` and adds `gpu_status` (`ok`/`error`/`rebooting`/`unknown`/`absent`/`disabled`), `gpu_error` (with a `driver mismatch: kernel module X, libcuda Y` hint), `gpu_reboot_blocked`, etc., plus live `gpu_pstate` / `gpu_power_w` from `nvidia-smi` (10 s cache; idle = P8 / ~1 W — the GTX 1650 Ti has no runtime D3, so it never powers off fully). Two failures `WORKER_GPU_CONFIRM_SECONDS` apart → `rebooting` → after `WORKER_GPU_REBOOT_DELAY_SECONDS` (90) and once idle, `WORKER_GPU_REBOOT_COMMAND` (`sudo -n /usr/bin/systemctl reboot`). Limits (`WORKER_GPU_REBOOT_COOLDOWN_SECONDS` 6 h, `WORKER_GPU_REBOOT_MAX_PER_DAY` 2) are persisted in `WORKER_GPU_STATE_FILE` (`temp/gpu_reboot.json`, recorded before the call) so a GPU a reboot doesn't fix can't cause a loop.
+
+Master (`worker/client.py`): `_track_gpu` treats `gpu_status` error/rebooting as "unavailable for dispatch" **without** WOL or marking the worker offline, and records `get_worker_unavailable_reason()` for the per-video log (`Worker unavailable (GPU error: …), processing locally.`). On a change of (gpu_status, gpu_reboot_blocked) it calls the callback set by `set_gpu_change_callback`. `main.on_worker_gpu_change` sends plain-text Ukrainian Telegram alerts with the `USERNAME` mention, not debounced (the worker already confirms): 🔄 rebooting / ⚠️ broken + why no reboot ("треба глянути вручну") / ✅ back with the duration. An unconfirmed `error` (no blocked reason yet) and a never-announced blip are silent. The dashboard passes the fields through `/api/monitoring` → `worker`. The Android Worker card shows a GPU row.
 
 ### Highlight Clips and Daily Directories
 

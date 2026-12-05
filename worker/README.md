@@ -141,9 +141,23 @@ Returns worker status. Used by master for availability checks and by the Android
   "memory_total_mb": 7892,
   "cpu_temp_c": 44.0,
   "nas_route": "primary",
-  "nas_source": "//10.0.0.1/NAS"
+  "nas_source": "//10.0.0.1/NAS",
+  "gpu_status": "ok",
+  "gpu_error": null,
+  "gpu_checked_ts": 1796460000.0,
+  "gpu_fail_since_ts": null,
+  "gpu_reboot_at_ts": null,
+  "gpu_reboot_blocked": null,
+  "gpu_last_reboot_ts": null,
+  "gpu_reboots_24h": 0,
+  "gpu_pstate": "P8",
+  "gpu_power_w": 1.04
 }
 ```
+
+- `gpu_status`: `ok` / `error` / `rebooting` / `unknown` (not probed yet) / `absent` (no `libcuda`) / `disabled` — see [GPU self-heal](#gpu-self-heal-cuda-error-804). `status` stays `"ok"` while the GPU is broken; the master reads `gpu_status` to stop dispatching.
+- `gpu_pstate` / `gpu_power_w`: live performance state (P0 = full clocks … P8 = idle) and power draw from `nvidia-smi` (cached `WORKER_GPU_PERF_CACHE_SECONDS`, default 10 s); `null` when unavailable. Idle should settle at P8 / ~1 W within ~30 s of the last video (this GPU has no runtime D3, so it never powers off completely).
+- `gpu_reboot_blocked`: why a broken GPU is *not* being fixed by a reboot: `disabled` / `cooldown` / `daily_limit` / `command_failed`.
 
 - `nas_route`: `"primary"` or `"fallback"` — whether `nas-failover` has switched the NAS mount to the master's Wi-Fi IP (from its runtime drop-in, path overridable via `NAS_FAILOVER_DROPIN`).
 - `nas_source`: CIFS source currently mounted at the NAS mount point (`null` when not mounted at the moment, e.g. automount idle). Read from `/proc/mounts`, never by touching the mount.
@@ -177,6 +191,8 @@ Response:
 
 `result` has the same shape as `detect_motion()` return value, with all paths translated back to master-perspective (Windows format).
 
+While the GPU is broken it answers **503** `{"detail": "gpu_unavailable: <error>"}` at once instead of running detection (the master doesn't retry a 503 and processes locally).
+
 ---
 
 ## Configuration Reference
@@ -198,6 +214,15 @@ Response:
 | `WORKER_MONITOR_INTERVAL` | `60` | Master: background health check period (s) — sends WOL even when no videos arrive. `0` disables |
 | `WORKER_WOL_WAIT_SECONDS` | `120` | Master: after a WOL packet, a new video waits up to this long for the worker to boot before processing locally. `0` = never wait |
 | `WORKER_WOL_WAIT_MAX_ATTEMPTS` | `3` | Master: only wait during the first N WOL attempts of an outage (a worker that never wakes stops delaying videos) |
+| `WORKER_GPU_CHECK_INTERVAL` | `300` | Worker: CUDA probe period (s); also probed on demand before a detection when the last result is older. `0` = GPU checks, gate and reboot all off |
+| `WORKER_GPU_CONFIRM_SECONDS` | `30` | Worker: a failed probe is repeated after this delay; two failures in a row = confirmed |
+| `WORKER_GPU_PROBE_TIMEOUT` | `30` | Worker: a probe still running after this counts as a failure |
+| `WORKER_GPU_REBOOT` | `true` | Worker: reboot the machine on a confirmed GPU failure |
+| `WORKER_GPU_REBOOT_DELAY_SECONDS` | `90` | Worker: `rebooting` is reported this long before the reboot (lets the master alert); the reboot also waits for running tasks |
+| `WORKER_GPU_REBOOT_COOLDOWN_SECONDS` | `21600` | Worker: no second automatic reboot within 6 h — a GPU a reboot didn't fix needs a human |
+| `WORKER_GPU_REBOOT_MAX_PER_DAY` | `2` | Worker: at most this many automatic reboots per rolling 24 h |
+| `WORKER_GPU_REBOOT_COMMAND` | `sudo -n /usr/bin/systemctl reboot` | Worker: the reboot command (the service user needs passwordless sudo for it) |
+| `WORKER_GPU_STATE_FILE` | `temp/gpu_reboot.json` | Worker: reboot history (survives restarts/reboots, so the limits hold) |
 
 All `detect_motion` env vars work on the worker the same way as on the master (`CONF_THRESHOLD`, `IOU_THRESHOLD`, `IMGSZ`, `TRACKER_CONFIG`, `OBJECT_DETECTION_MODEL_PATH`, `REID_*`, etc).
 
@@ -243,12 +268,28 @@ Power use is negligible: one TCP connect to the master's SMB port every `CHECK_I
 
 ---
 
+## GPU self-heal (CUDA error 804)
+
+When unattended-upgrades updates the NVIDIA driver, the new userspace `libcuda` no longer matches the kernel module that stays loaded until a reboot, and every CUDA init fails with **error 804** (`CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE`, "forward compatibility was attempted on non supported HW"). TensorRT then segfaults the whole worker on the first video with motion. systemd restarts it and the next video crashes it again, while `/health` keeps answering, so the master used to pay 3 failed dispatch attempts per video before processing locally.
+
+`worker/gpu_health.py`:
+
+- **Probe** at startup, every `WORKER_GPU_CHECK_INTERVAL` (skipped on battery while healthy, so the dGPU isn't woken) and on demand before a detection when the last result is stale. The probe runs a tiny subprocess that calls `cuInit` + `cuDeviceGetCount` via ctypes (~0.2 s, no CUDA context, no VRAM). It runs in a subprocess because a broken driver can crash or poison the calling process, and a fresh process loads the libcuda currently on disk. On failure the error says whether the loaded kernel module and libcuda versions differ (`driver mismatch: kernel module 580.178.04, libcuda 580.196.07`).
+- **Gate:** while broken, `/detect-motion` returns 503 at once (no segfault) and `/health` reports `gpu_status`. The master stops dispatching without sending WOL and processes locally.
+- **Self-heal:** a confirmed failure (two probes `WORKER_GPU_CONFIRM_SECONDS` apart) switches to `rebooting`. After `WORKER_GPU_REBOOT_DELAY_SECONDS`, once no task is running, the worker runs `WORKER_GPU_REBOOT_COMMAND`. Each attempt is recorded in `WORKER_GPU_STATE_FILE` *before* it runs. The cooldown and daily cap stop a reboot loop when a reboot doesn't help (then `gpu_reboot_blocked` says why).
+- **Master alerts** (Telegram, plain text + `USERNAME` mention): "🔄 Воркер: GPU не працює (…). Перезавантажую воркер, а поки обробляю відео сам." → "✅ Воркер: GPU знову працює після перезавантаження (не працювала 4 хвилини)."; if no reboot is possible: "⚠️ … — треба глянути вручну." An unconfirmed single failure isn't announced. The per-video log says `Worker unavailable (GPU error: …), processing locally.` The Android Monitoring tab shows a GPU row on the Worker card.
+
+The reboot needs passwordless sudo for the service user (`ghost` on the production worker already has it). For a narrower rule: `echo 'ghost ALL=(root) NOPASSWD: /usr/bin/systemctl reboot' | sudo tee /etc/sudoers.d/worker-reboot`. Check with `sudo -n -l /usr/bin/systemctl reboot`. Without it, the GPU still gets gated and alerted, with `gpu_reboot_blocked: command_failed`.
+
+---
+
 ## Files
 
 | File | Description |
 |---|---|
 | `server.py` | FastAPI server — path translation, log capture, result copy |
 | `client.py` | Master-side client — health check, async dispatch, log replay, local fallback |
+| `gpu_health.py` | Worker CUDA probe, dispatch gate and self-healing reboot (see GPU self-heal) |
 | `worker.service` | systemd service unit |
 | `nas_failover.sh` / `nas-failover.service` | NAS mount failover between direct-ethernet and Wi-Fi master IPs |
 | `requirements.txt` | Worker-only Python dependencies |

@@ -20,7 +20,7 @@ import time as _time
 
 import psutil
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 load_dotenv()
@@ -58,6 +58,7 @@ for name in ("httpx", "uvicorn.access", "moviepy", "ultralytics"):
 
 # --- Import detect_motion after env is loaded ---
 from detect_motion import detect_motion  # noqa: E402
+from worker import gpu_health  # noqa: E402
 
 # --- Executor and task tracking ---
 executor = concurrent.futures.ThreadPoolExecutor(max_workers=WORKER_MAX_CONCURRENT)
@@ -270,6 +271,7 @@ async def _gallery_precheck_loop():
 @app.on_event("startup")
 async def startup():
     asyncio.create_task(_gallery_precheck_loop())
+    asyncio.create_task(gpu_health.gpu_monitor_loop(lambda: _active_tasks, _on_battery))
 
 
 # --- Endpoints ---
@@ -330,6 +332,10 @@ async def health():
         "cpu_temp_c": cpu_temp,
         "nas_route": nas_route,
         "nas_source": nas_source,
+        # "status" stays "ok" while the GPU is broken (the worker answers; power/link unaffected) —
+        # the master reads gpu_status to stop dispatching and alert.
+        **gpu_health.get_status(),
+        **(await gpu_health.read_perf()),
     }
 
 
@@ -343,6 +349,13 @@ async def detect_motion_endpoint(req: DetectMotionRequest):
 
     video_basename = os.path.basename(video_path_cifs)
     logger.info("[%s] Received from master. fast_processing=%s", video_basename, req.fast_processing)
+
+    # A broken CUDA driver makes TensorRT segfault the whole server: refuse instead, so the
+    # master falls back to local at once (503 is not retried by the master).
+    gpu_error = await gpu_health.ensure_checked()
+    if gpu_error:
+        logger.warning("[%s] Rejected: GPU unavailable (%s).", video_basename, gpu_error)
+        raise HTTPException(status_code=503, detail=f"gpu_unavailable: {gpu_error}")
 
     async with _task_lock:
         _active_tasks += 1

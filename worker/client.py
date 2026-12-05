@@ -79,6 +79,11 @@ _route_change_callback = None  # fn(kind) with kind "link"/"nas"; set by main fo
 # Last answer to /health, for the power monitor: "online" / "on_battery" / "offline" + wall time.
 _worker_power_state = None
 _worker_power_ts = 0.0
+# Worker GPU health (worker/gpu_health.py): "ok" / "error" / "rebooting", None until reported
+# (older worker, GPU checks disabled, no GPU). error/rebooting = answers but can't process.
+_last_gpu_key = None  # (gpu_status, gpu_reboot_blocked) last seen
+_gpu_change_callback = None  # fn(prev, cur, info) on a gpu_status change; set by main for alerts
+_unavailable_reason = None  # why the last health check said "unavailable", for the per-video log
 
 # --- Lazy-loaded local detect_motion ---
 _detect_motion_fn = None
@@ -129,6 +134,45 @@ def set_route_change_callback(fn):
     """Register fn(kind) called (from any thread) when the "link" or "nas" route changes."""
     global _route_change_callback
     _route_change_callback = fn
+
+
+def set_gpu_change_callback(fn):
+    """Register fn(prev, cur, info) called (from any thread) when the worker's gpu_status
+    ("ok" / "error" / "rebooting") or its gpu_reboot_blocked reason changes.
+    info = the worker's gpu_* /health fields."""
+    global _gpu_change_callback
+    _gpu_change_callback = fn
+
+
+def get_worker_unavailable_reason():
+    """Short reason the worker was last found unavailable ("offline", "GPU error: ...", ...)."""
+    return _unavailable_reason
+
+
+def _track_gpu(data):
+    """Follow the worker-reported gpu_status; returns True if the GPU can't be used."""
+    global _last_gpu_key
+    cur = data.get("gpu_status")
+    bad = cur in ("error", "rebooting")
+    key = (cur, data.get("gpu_reboot_blocked"))
+    if cur not in ("ok", "error", "rebooting") or key == _last_gpu_key:
+        return bad
+    prev = _last_gpu_key[0] if _last_gpu_key else None
+    _last_gpu_key = key
+    if prev is None and cur == "ok":
+        return False  # first sight, healthy: nothing to report
+    if bad:
+        logger.warning("Worker GPU %s%s: %s — processing locally until it recovers.", cur,
+                       f" (reboot blocked: {key[1]})" if key[1] else "", data.get("gpu_error"))
+    elif prev != "ok":
+        logger.info("Worker GPU is ok again.")
+    cb = _gpu_change_callback
+    if cb is not None:
+        try:
+            cb(prev, cur, {k: v for k, v in data.items() if k.startswith("gpu_")})
+        except Exception as e:
+            logger.debug("GPU change callback failed: %r", e)
+    return bad
 
 
 def _notify_route_change(kind):
@@ -197,7 +241,7 @@ def _check_worker_health(log_failures: bool = True) -> bool:
     log_failures=False logs failures at DEBUG (used by the periodic monitor, so a long
     outage doesn't write two warnings a minute).
     """
-    global _last_worker_battery, _active_worker_url, _last_nas_route
+    global _last_worker_battery, _active_worker_url, _last_nas_route, _unavailable_reason
     log_fail = logger.warning if log_failures else logger.debug
     for attempt in range(2):
         errors = []
@@ -222,12 +266,20 @@ def _check_worker_health(log_failures: bool = True) -> bool:
                     logger.warning("Worker NAS route: %s -> %s", _last_nas_route or "unknown", nas_route)
                 _last_nas_route = nas_route
                 _notify_route_change("nas")
+            gpu_bad = _track_gpu(data)
             if not status_ok:
+                _unavailable_reason = f"status {data.get('status')!r}"
                 return False
             _last_worker_battery = battery
+            if gpu_bad:
+                # Answers but can't run detection — no WOL, power state stays as reported.
+                _unavailable_reason = f"GPU {data.get('gpu_status')}: {data.get('gpu_error')}"
+                return False
             if battery is not None and battery < WORKER_MIN_BATTERY:
                 logger.warning("Worker battery low (%s%%), skipping remote dispatch.", battery)
+                _unavailable_reason = f"battery low ({battery}%)"
                 return False
+            _unavailable_reason = None
             return True
         err = errors[0] if len(errors) == 1 else errors
         if attempt == 0:
@@ -236,6 +288,7 @@ def _check_worker_health(log_failures: bool = True) -> bool:
         else:
             log_fail("Worker health check failed: %r", err)
             _last_worker_battery = None
+            _unavailable_reason = "offline"
             _set_worker_power_state("offline")
             try_wol_if_needed()
             return False
@@ -251,7 +304,7 @@ def _record_health(ok: bool) -> None:
     if ok:
         _wol_attempts_since_online = 0
     if was_ok and not ok:
-        logger.warning("Worker became unavailable.")
+        logger.warning("Worker became unavailable (%s).", _unavailable_reason or "unknown")
     elif not was_ok and ok:
         logger.info("Worker is online (%s).", _active_worker_url)
 
