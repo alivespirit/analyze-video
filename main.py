@@ -460,7 +460,7 @@ from worker.client import (
 from telegram_notification import button_callback, send_notifications, reaction_callback, cleanup_temp_media, send_extra_frame_reply
 from path_utils import parse_datetime_from_path
 import re
-from camera_monitor import camera_monitor_loop
+from camera_monitor import camera_monitor_loop, _fmt_duration_uk as _fmt_duration_short
 from power_monitor import power_monitor_loop, _fmt_duration_uk
 
 # Initialize the Application
@@ -1625,17 +1625,19 @@ def _router_state_path() -> str:
 
 
 def _load_router_state() -> dict:
-    """{"reboots": [ts, ...], "empty_streak": n}. Never raises."""
+    """{"reboots": [ts, ...], "empty_streak": n, "streak_start_ts": ts|null}. Never raises."""
     try:
         with open(_router_state_path(), "r", encoding="utf-8") as f:
             data = json.load(f)
+        start = data.get("streak_start_ts")
         return {"reboots": [float(t) for t in data.get("reboots", [])],
-                "empty_streak": int(data.get("empty_streak", 0))}
+                "empty_streak": int(data.get("empty_streak", 0)),
+                "streak_start_ts": float(start) if start is not None else None}
     except FileNotFoundError:
         pass
     except Exception as e:
         logger.warning(f"Router reboot state unreadable ({e!r}); treating as empty.")
-    return {"reboots": [], "empty_streak": 0}
+    return {"reboots": [], "empty_streak": 0, "streak_start_ts": None}
 
 
 def _save_router_state(state: dict) -> None:
@@ -1658,6 +1660,7 @@ def note_upload_ok_for_router_reboot() -> None:
         state = _load_router_state()
         if state["empty_streak"]:
             state["empty_streak"] = 0
+            state["streak_start_ts"] = None
             _save_router_state(state)
     except Exception as e:
         logger.warning(f"Router empty-streak reset failed: {e!r}")
@@ -1674,6 +1677,8 @@ def note_empty_for_router_reboot(file_basename: str) -> None:
         _router_empty_ts[:] = [t for t in _router_empty_ts if now - t <= ROUTER_REBOOT_WINDOW_SECONDS]
         window_count = len(_router_empty_ts)
         state = _load_router_state()
+        if state["empty_streak"] == 0:
+            state["streak_start_ts"] = now  # first empty of a new streak
         state["empty_streak"] += 1
         streak = state["empty_streak"]
         reboots = state["reboots"] = [t for t in state["reboots"] if now - t <= 86400]
@@ -1696,13 +1701,19 @@ def note_empty_for_router_reboot(file_basename: str) -> None:
             return
         # Record the attempt up front: a failed/crashed attempt still counts toward the limits.
         reboots.append(now)
+        streak_start = state["streak_start_ts"]
         state["empty_streak"] = 0
+        state["streak_start_ts"] = None
         _save_router_state(state)
         _router_empty_ts.clear()
-        if by_window:
-            reason = f"{window_count} шт за {int(round(ROUTER_REBOOT_WINDOW_SECONDS / 60))} хв"
-        else:
+        # Streak wins when both rules fire (the defaults are equal, so 2 empties in a row within the
+        # window trip both): "no good upload in between" is the more telling fact.
+        if by_streak:
             reason = f"{streak} шт поспіль"
+            if streak >= 2 and streak_start is not None:
+                reason += f" за {_fmt_duration_short(now - streak_start)}"
+        else:
+            reason = f"{window_count} шт за {int(round(ROUTER_REBOOT_WINDOW_SECONDS / 60))} хв"
         _router_reboot_running = True
         asyncio.create_task(_router_reboot(file_basename, reason), name="RouterReboot")
     except Exception as e:
